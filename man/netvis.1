@@ -1,9 +1,9 @@
-.TH NETVIS 1 "2026-12-29" "netvis" "User Commands"
+.TH NETVIS 1 "2026-12-29" "netvis 1.0.0-alpha" "User Commands"
 .SH NAME
 netvis \- show a tree of local LAN and VPN nodes grouped by subnet
 .SH SYNOPSIS
 .B netvis
-[\fICIDR\fR...] [\fB\-n\fR] [\fB\-r\fR] [\fB\-m\fR \fIMAX\fR] [\fB\-A\fR] [\fB\-V\fR] [\fB\-P\fR] [\fB\-a\fR]
+[\fICIDR\fR...] [\fB\-n\fR] [\fB\-r\fR] [\fB\-m\fR \fIMAX\fR] [\fB\-A\fR] [\fB\-V\fR] [\fB\-P\fR] [\fB\-a\fR] [\fB\-v\fR]
 .SH DESCRIPTION
 Runs the pipeline
 .BR netvis-ifaces (1)
@@ -30,6 +30,10 @@ are passed to
 .B \-a
 is passed to
 .BR netvis-tree (1);
+.B \-v
+(or
+.BR \-\-version )
+prints the version and exits;
 all other options are passed to
 .BR netvis-scan (1).
 .SH SEE ALSO

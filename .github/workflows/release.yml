@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Build and package
+        run: |
+          make
+          pkg="netvis-${GITHUB_REF_NAME}-linux-x86_64"
+          make install DESTDIR="$PWD/stage" PREFIX=/usr/local
+          mkdir -p "dist/${pkg}"
+          cp -a stage/usr/local/* "dist/${pkg}/"
+          cp README.md LICENSE "dist/${pkg}/"
+          tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
+          sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pkg="netvis-${GITHUB_REF_NAME}-linux-x86_64"
+          args=(--repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes)
+          case "${GITHUB_REF_NAME}" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" \
+            "${pkg}.tar.gz" "${pkg}.tar.gz.sha256"

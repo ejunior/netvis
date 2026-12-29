@@ -1,11 +1,14 @@
 #!/bin/sh
-# netvis [CIDR...] [-n] [-r] [-m MAX] [-A] [-V] [-P] [-a]
+# netvis [CIDR...] [-n] [-r] [-m MAX] [-A] [-V] [-P] [-a] [-v]
 #   CIDRs (e.g. 10.2.11.0/24) are checked instead of the local interfaces.
 #   -A/-V/-P go to netvis-enrich; -a goes to netvis-tree; others go to netvis-scan.
-d=$(dirname "$0")/build
+VERSION="1.0.0-alpha"
+d=$(dirname "$0")
+[ -d "$d/build" ] && d="$d/build"
 cidrs=""; scan=""; enrich=""; tree=""
 while [ $# -gt 0 ]; do
     case $1 in
+        -v|--version) echo "netvis $VERSION"; exit 0 ;;
         [0-9]*/*) cidrs="$cidrs $1" ;;
         -A|-V|-P) enrich="$enrich $1" ;;
         -a) tree="-a" ;;
