@@ -1,0 +1,39 @@
+.TH NETVIS 1 "2026-12-29" "netvis" "User Commands"
+.SH NAME
+netvis \- show a tree of local LAN and VPN nodes grouped by subnet
+.SH SYNOPSIS
+.B netvis
+[\fICIDR\fR...] [\fB\-n\fR] [\fB\-r\fR] [\fB\-m\fR \fIMAX\fR] [\fB\-A\fR] [\fB\-V\fR] [\fB\-P\fR] [\fB\-a\fR]
+.SH DESCRIPTION
+Runs the pipeline
+.BR netvis-ifaces (1)
+|
+.BR netvis-scan (1)
+|
+.BR netvis-enrich (1)
+|
+.BR netvis-tree (1).
+.PP
+Optional
+.I CIDR
+arguments (for example
+.BR 10.2.11.0/24 )
+are passed to
+.BR netvis-ifaces (1)
+to check those subnets instead of the local interfaces.
+.BR \-A ,
+.BR \-V ,
+and
+.B \-P
+are passed to
+.BR netvis-enrich (1);
+.B \-a
+is passed to
+.BR netvis-tree (1);
+all other options are passed to
+.BR netvis-scan (1).
+.SH SEE ALSO
+.BR netvis-ifaces (1),
+.BR netvis-scan (1),
+.BR netvis-enrich (1),
+.BR netvis-tree (1)

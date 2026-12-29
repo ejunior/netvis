@@ -1,0 +1,43 @@
+.TH NETVIS-SCAN 1 "2026-12-29" "netvis" "User Commands"
+.SH NAME
+netvis-scan \- discover hosts on subnets read from standard input
+.SH SYNOPSIS
+.B netvis-scan
+[\fB\-n\fR] [\fB\-r\fR] [\fB\-m\fR \fIMAX\fR]
+.SH DESCRIPTION
+Reads
+.I iface kind cidr addr
+lines (see
+.BR netvis-ifaces (1))
+and writes tab-separated lines:
+.IP
+.I iface kind cidr ip mac host self
+.PP
+Each host is probed with non-blocking TCP connects to ports 22, 80, and 443 (no root required). Hosts that accept or refuse a connection are considered up, and the probes also populate the kernel ARP cache read from
+.IR /proc/net/arp .
+For the local interface itself, Ethernet/Wi-Fi MAC addresses are read from
+.IR /sys/class/net/<iface>/address .
+.I mac
+and
+.I host
+are
+.B \-
+when unknown;
+.I self
+is
+.B self
+for the local address.
+.SH OPTIONS
+.TP
+.B \-n
+Do not probe; use the existing ARP table only.
+.TP
+.B \-r
+Skip reverse DNS lookups.
+.TP
+.BI \-m " MAX"
+Skip probing subnets with more than MAX addresses (default 1024).
+.SH FILES
+.I /proc/net/arp
+.SH SEE ALSO
+.BR netvis-tree (1)
