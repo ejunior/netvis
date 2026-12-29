@@ -1,4 +1,4 @@
-# netvis
+# netvis - Network visualization
 
 Zero-dependency C11 Unix-philosophy CLI pipeline that discovers local LAN and VPN nodes, probes open services and banners without root, and renders them as a nested subnet tree.
 
