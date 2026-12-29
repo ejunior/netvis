@@ -1,43 +1,122 @@
-.TH NETVIS 1 "2026-12-29" "netvis 1.0.0-alpha" "User Commands"
+.TH NETVIS 1 "2026-12-29" "netvis 1.0.1-alpha" "User Commands"
 .SH NAME
-netvis \- show a tree of local LAN and VPN nodes grouped by subnet
+netvis \- discover local LAN and VPN nodes and display a nested subnet tree
 .SH SYNOPSIS
 .B netvis
-[\fICIDR\fR...] [\fB\-n\fR] [\fB\-r\fR] [\fB\-m\fR \fIMAX\fR] [\fB\-A\fR] [\fB\-V\fR] [\fB\-P\fR] [\fB\-a\fR] [\fB\-v\fR]
+[\fIOPTIONS\fR] [\fICIDR\fR...]
 .SH DESCRIPTION
-Runs the pipeline
-.BR netvis-ifaces (1)
-|
-.BR netvis-scan (1)
-|
-.BR netvis-enrich (1)
-|
-.BR netvis-tree (1).
+.B netvis
+is a single zero-dependency C11 executable that discovers local LAN and VPN subnets, finds live hosts without root privileges, enriches them with vendor/mDNS/port-banner data, and displays the result as a tree grouped by
+.BR LAN ,
+.BR VPN ,
+and
+.BR UNREACHABLE
+with subnets nested by CIDR containment.
+.PP
+With no mode flag,
+.B netvis
+runs the full pipeline (interface discovery, scan, enrichment, and tree rendering). Individual stages can be accessed as tab-separated text (TSV) using
+.BR \-i ,
+.BR \-s ,
+.BR \-e ,
+or
+.BR \-t .
 .PP
 Optional
 .I CIDR
 arguments (for example
 .BR 10.2.11.0/24 )
-are passed to
-.BR netvis-ifaces (1)
-to check those subnets instead of the local interfaces.
-.BR \-A ,
-.BR \-V ,
-and
-.B \-P
-are passed to
-.BR netvis-enrich (1);
-.B \-a
-is passed to
-.BR netvis-tree (1);
-.B \-v
-(or
-.BR \-\-version )
-prints the version and exits;
-all other options are passed to
-.BR netvis-scan (1).
-.SH SEE ALSO
-.BR netvis-ifaces (1),
-.BR netvis-scan (1),
-.BR netvis-enrich (1),
-.BR netvis-tree (1)
+check those subnets against
+.I /proc/net/route
+instead of listing local interfaces. Subnets with no matching route are marked
+.BR "NOT CONNECTED (no route)" .
+.SH OPTIONS
+.SS Modes (mutually exclusive)
+.TP
+.BR \-i ", " \-\-ifaces
+List up, non-loopback IPv4 interface subnets and VPN routes from
+.I /proc/net/route
+(or classify given
+.I CIDR
+arguments) as 4-column TSV:
+.I iface kind cidr addr
+.TP
+.BR \-s ", " \-\-scan
+Discover hosts and emit 7-column TSV:
+.I iface kind cidr ip mac host self
+.TP
+.BR \-e ", " \-\-enrich
+Discover hosts, enrich them, and emit 9-column TSV:
+.I iface kind cidr ip mac host self vendor services
+.TP
+.BR \-t ", " \-\-tree
+Read 7- or 9-column TSV from standard input and render the subnet tree.
+.SS Scan options
+.TP
+.BR \-n ", " \-\-no\-probe
+Do not send TCP probes; read existing ARP cache entries only.
+.TP
+.BR \-r ", " \-\-no\-dns
+Skip reverse DNS lookups.
+.TP
+.BR \-m ", " \-\-max " " \fIMAX\fR
+Skip probing subnets larger than
+.I MAX
+addresses (default 1024).
+.PP
+When probing is enabled, each host is tested with non-blocking TCP connects to ports 22, 80, and 443. Hosts that accept or refuse a connection are considered up, and local Ethernet/Wi-Fi MAC addresses are read from
+.IR /sys/class/net/<iface>/address .
+.SS Enrichment options
+.TP
+.BR \-A ", " \-\-no\-avahi
+Do not query
+.BR avahi-browse (1)
+for mDNS hostnames and service types.
+.TP
+.BR \-V ", " \-\-no\-vendor
+Do not look up MAC vendors in the local IEEE OUI database (locally administered MACs are flagged as
+.BR (random-mac) ).
+.TP
+.BR \-P ", " \-\-no\-ports
+Do not probe common TCP ports (22, 23, 53, 80, 139, 443, 445, 548, 631, 1883, 3000, 3306, 3389, 5432, 5900, 6379, 8000, 8006, 8080, 8443, 9000, 9090, 9100) or grab SSH/VNC/HTTP/TLS banners.
+.TP
+.BR \-E ", " \-\-no\-enrich
+Skip all enrichment (equivalent to
+.BR "\-A \-V \-P" ).
+.SS Display and info
+.TP
+.BR \-a ", " \-\-ascii
+Use ASCII characters instead of Unicode box drawing.
+.TP
+.BR \-v ", " \-\-version
+Print version and exit.
+.TP
+.BR \-h ", " \-\-help
+Show help message and exit.
+.SH EXAMPLES
+.TP
+Default full tree visualization:
+.B netvis
+.TP
+Inspect specific subnets with ASCII output:
+.B netvis -a 10.8.0.0/24 10.8.1.0/24
+.TP
+Filter VPN hosts as TSV and re-render as a tree:
+.B netvis -e | awk -F'\et' '$2 == "vpn"' | netvis -t
+.TP
+List interface and VPN route subnets only:
+.B netvis -i
+.SH FILES
+.I /proc/net/route
+.br
+.I /proc/net/arp
+.br
+.I /sys/class/net/<iface>/address
+.br
+.I /usr/share/ieee-data/oui.txt
+.br
+.I /var/lib/ieee-data/oui.txt
+.br
+.I /usr/share/hwdata/oui.txt
+.SH EXIT STATUS
+0 on success, 1 on system error, 2 on invalid arguments.

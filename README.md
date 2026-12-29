@@ -1,26 +1,53 @@
 # netvis - Network visualization
 
-Zero-dependency C11 Unix-philosophy CLI pipeline that discovers local LAN and VPN nodes, probes open services and banners without root, and renders them as a nested subnet tree.
+Single zero-dependency C11 executable that discovers local LAN and VPN nodes, probes open services and banners without root, and renders them as a nested subnet tree.
 
-Each tool does one job and reads/writes tab-separated text (`TSV`), so they compose cleanly with standard pipes:
-
-```sh
-netvis-ifaces [CIDR...] | netvis-scan [-n] [-r] [-m MAX] | netvis-enrich [-A] [-V] [-P] | netvis-tree [-a]
-```
-
-Or run the wrapper script:
+By default, running `netvis` performs full discovery, enrichment, and tree rendering. Each stage can also be accessed individually via flags as tab-separated text (`TSV`), keeping it composable with standard Unix tools.
 
 ```sh
-./netvis [CIDR...] [-n] [-r] [-m MAX] [-A] [-V] [-P] [-a]
+netvis [OPTIONS] [CIDR...]
 ```
 
-## Components
+## Usage & Options
 
-- **`netvis-ifaces`** — Lists active IPv4 interface subnets and automatically includes routes leaving through VPN interfaces from `/proc/net/route`. Outputs `iface kind cidr addr` (`kind` = `lan`, `vpn`, or `none`). With explicit `CIDR...` arguments, classifies those subnets against the routing table instead.
-- **`netvis-scan`** — Discovers live hosts using parallel non-blocking TCP connects to ports `22`, `80`, and `443` (no root required), reads `/proc/net/arp` and local interface MACs from `/sys/class/net/<iface>/address`, and performs reverse DNS lookups. Outputs `iface kind cidr ip mac host self`.
-- **`netvis-enrich`** — Adds IEEE OUI MAC vendor lookups (flagging locally-administered/randomized MACs), local mDNS hostnames and services via `avahi-browse`, and non-blocking TCP port/banner probing across 23 common ports (SSH/VNC greetings, HTTP `<title>`/`Server`, and TLS leaf certificate CNs). Unavailable sources are skipped.
-- **`netvis-tree`** — Renders discovered hosts grouped by `LAN`, `VPN`, and `UNREACHABLE`, nesting subnets by CIDR containment to visualize subnet divisions. Supports Unicode or ASCII (`-a`) box drawing.
-- **`netvis`** — Convenience wrapper running the full pipeline.
+### Modes (mutually exclusive)
+- *(default)* — Full discovery, enrichment, and tree display
+- `-i`, `--ifaces` — List active IPv4 interface subnets and VPN routes from `/proc/net/route` (or classify given `CIDR...` arguments) as 4-column TSV: `iface kind cidr addr`
+- `-s`, `--scan` — Discover hosts and emit 7-column TSV: `iface kind cidr ip mac host self`
+- `-e`, `--enrich` — Discover, enrich, and emit 9-column TSV: `iface kind cidr ip mac host self vendor services`
+- `-t`, `--tree` — Read 7- or 9-column TSV from `stdin` and render the tree
+
+### Scan options
+- `-n`, `--no-probe` — Do not send TCP probes; use the ARP cache only
+- `-r`, `--no-dns` — Skip reverse DNS lookups
+- `-m`, `--max MAX` — Skip probing subnets larger than `MAX` addresses (default `1024`)
+
+### Enrichment options
+- `-A`, `--no-avahi` — Do not query `avahi-browse` for mDNS hostnames and services
+- `-V`, `--no-vendor` — Do not look up MAC vendors in the local IEEE OUI database (flags randomized MACs as `(random-mac)`)
+- `-P`, `--no-ports` — Do not probe the 23 common TCP ports or grab SSH/VNC/HTTP/TLS banners
+- `-E`, `--no-enrich` — Skip all enrichment (equivalent to `-A -V -P`)
+
+### Display / info
+- `-a`, `--ascii` — Use ASCII characters instead of Unicode box drawing
+- `-v`, `--version` — Print version and exit
+- `-h`, `--help` — Show help and exit
+
+## Examples
+
+```sh
+# Full tree visualization (default)
+netvis
+
+# Check specific subnets with ASCII tree characters
+netvis -a 10.8.0.0/24 10.8.1.0/24
+
+# Filter VPN hosts via Unix pipes and re-render as a tree
+netvis -e | awk -F'\t' '$2 == "vpn"' | netvis -t
+
+# List detected interfaces and VPN routes only
+netvis -i
+```
 
 ## Example output
 
@@ -43,24 +70,31 @@ network
 
 ## Build & install
 
-Requirements: Linux, a C11 compiler (e.g. `gcc` or `clang`), and `make`. No external libraries are needed.
+### From GitHub Releases
+Download the latest `netvis-v*-linux-x86_64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and copy `bin/netvis` and `share/man/man1/netvis.1` to `/usr/local`:
+
+```sh
+sha256sum -c netvis-v1.0.1-alpha-linux-x86_64.tar.gz.sha256
+tar -xzf netvis-v1.0.1-alpha-linux-x86_64.tar.gz
+sudo cp netvis-v1.0.1-alpha-linux-x86_64/bin/netvis /usr/local/bin/
+sudo cp netvis-v1.0.1-alpha-linux-x86_64/share/man/man1/netvis.1 /usr/local/share/man/man1/
+```
+
+### From source
+Requirements: Linux, a C11 compiler (`gcc` or `clang`), and `make`. No external libraries are needed.
+
+```sh
+make
+sudo make install   # installs netvis and man/netvis.1 to /usr/local by default (override with PREFIX=...)
+```
 
 Optional runtime enhancements (skipped if missing):
 - `avahi-browse` for mDNS hostname and service discovery
 - An IEEE OUI database at `/usr/share/ieee-data/oui.txt`, `/var/lib/ieee-data/oui.txt`, or `/usr/share/hwdata/oui.txt`
 
-```sh
-make
-sudo make install   # installs binaries and man pages to /usr/local by default (override with PREFIX=...)
-```
-
 ## Documentation
-
-Man pages are included under `man/`:
 
 ```sh
 man -l man/netvis.1   # before installing
-man netvis            # after make install
+man netvis            # after installing
 ```
-
-See also: `netvis-ifaces(1)`, `netvis-scan(1)`, `netvis-enrich(1)`, and `netvis-tree(1)`.

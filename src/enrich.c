@@ -1,16 +1,11 @@
-/* netvis-enrich: stdin netvis-scan TSV -> same columns + vendor + services.
- * Sources (each optional, skipped if unavailable):
- *   avahi-browse -arpt   mDNS hostnames and service types
- *   OUI file             MAC vendor (ieee-data / hwdata); locally-administered MACs flagged
- *   TCP port/banner      open common ports plus SSH/VNC/HTTP/TLS banners (no root)
- * Flags: -A no avahi, -V no vendor lookup, -P no port/banner probing */
+#include "netvis.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
-#include <stdint.h>
 #include <time.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -19,16 +14,13 @@
 #include <netinet/in.h>
 
 #define MAXAV 1024
-#define MAXROWS 4096
+#define MAXUNIQ 4096
 #define MAXBANNERS 256
 #define CONNECT_BATCH 400
 #define BUF_CAP 4096
 
 static struct { char ip[16], host[128], svc[512]; } av[MAXAV];
 static int nav;
-
-static struct { char line[2048]; } rows[MAXROWS];
-static int nrows;
 
 /* kind: 0=port only, 1=server-speaks banner (SSH/VNC), 2=HTTP GET, 3=TLS 1.2 ClientHello */
 static const struct { uint16_t port; const char *name; int kind; } PORTS[] = {
@@ -43,7 +35,7 @@ static const struct { uint16_t port; const char *name; int kind; } PORTS[] = {
 };
 #define NPORTS (sizeof PORTS / sizeof PORTS[0])
 
-static struct { char ip[16]; char svc[512]; } probed[MAXROWS];
+static struct { uint32_t ip; char ips[16]; char svc[512]; } probed[MAXUNIQ];
 static int nprobed;
 
 static long now_ms(void) {
@@ -55,9 +47,13 @@ static long now_ms(void) {
 static void unescape(char *s) { /* avahi \DDD decimal escapes */
     char *o = s;
     for (; *s; s++) {
-        if (s[0] == '\\' && isdigit((unsigned char)s[1]) && isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3])) {
-            *o++ = (char)atoi((char[]){ s[1], s[2], s[3], 0 }); s += 3;
-        } else *o++ = *s;
+        if (s[0] == '\\' && isdigit((unsigned char)s[1]) &&
+            isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3])) {
+            *o++ = (char)atoi((char[]){ s[1], s[2], s[3], 0 });
+            s += 3;
+        } else {
+            *o++ = *s;
+        }
     }
     *o = 0;
 }
@@ -88,40 +84,64 @@ static void add_svc_str(char *dst, size_t cap, const char *name, const char *ban
 }
 
 static void load_avahi(void) {
+    nav = 0;
     FILE *p = popen("avahi-browse -arpt 2>/dev/null", "r");
     if (!p) return;
     char line[2048];
     while (fgets(line, sizeof line, p)) {
         if (line[0] != '=') continue;
-        char *f[10], *s = line; int n = 0;
+        char *f[10], *s = line;
+        int n = 0;
         line[strcspn(line, "\n")] = 0;
-        while (n < 10 && (f[n++] = s)) { s = strchr(s, ';'); if (s) *s++ = 0; else break; }
+        while (n < 10 && (f[n++] = s)) {
+            s = strchr(s, ';');
+            if (s) *s++ = 0;
+            else break;
+        }
         if (n < 9 || strcmp(f[2], "IPv4")) continue;
-        int i; for (i = 0; i < nav && strcmp(av[i].ip, f[7]); i++);
-        if (i == nav) { if (nav == MAXAV) continue; nav++; snprintf(av[i].ip, 16, "%s", f[7]); }
+        int i;
+        for (i = 0; i < nav && strcmp(av[i].ip, f[7]); i++);
+        if (i == nav) {
+            if (nav == MAXAV) continue;
+            nav++;
+            av[i].host[0] = 0;
+            av[i].svc[0] = 0;
+            snprintf(av[i].ip, sizeof av[i].ip, "%s", f[7]);
+        }
         unescape(f[6]);
         if (!av[i].host[0]) snprintf(av[i].host, sizeof av[i].host, "%s", f[6]);
-        char svc[64]; const char *t = f[4]; if (*t == '_') t++;
+        char svc[64];
+        const char *t = f[4];
+        if (*t == '_') t++;
         snprintf(svc, sizeof svc, "%s", t);
-        char *dot = strchr(svc, '.'); if (dot) *dot = 0;
+        char *dot = strchr(svc, '.');
+        if (dot) *dot = 0;
         add_svc_str(av[i].svc, sizeof av[i].svc, svc, NULL);
     }
     pclose(p);
 }
 
 static const char *ouifile(void) {
-    static const char *c[] = { "/usr/share/ieee-data/oui.txt", "/var/lib/ieee-data/oui.txt", "/usr/share/hwdata/oui.txt", 0 };
-    for (int i = 0; c[i]; i++) if (!access(c[i], R_OK)) return c[i];
-    return 0;
+    static const char *c[] = {
+        "/usr/share/ieee-data/oui.txt",
+        "/var/lib/ieee-data/oui.txt",
+        "/usr/share/hwdata/oui.txt",
+        NULL
+    };
+    for (int i = 0; c[i]; i++)
+        if (!access(c[i], R_OK)) return c[i];
+    return NULL;
 }
 
-static void vendor(const char *mac, char *out, size_t n) {
+static void vendor_lookup(const char *mac, char *out, size_t n) {
     unsigned b[3];
     snprintf(out, n, "-");
     if (sscanf(mac, "%x:%x:%x", &b[0], &b[1], &b[2]) != 3) return;
     if (b[0] & 2) { snprintf(out, n, "(random-mac)"); return; }
-    const char *file = ouifile(); if (!file) return;
-    FILE *f = fopen(file, "r"); if (!f) return;
+    const char *file = ouifile();
+    if (!file) return;
+    FILE *f = fopen(file, "r");
+    if (!f) return;
     char key[16], line[512];
     snprintf(key, sizeof key, "%02X-%02X-%02X", b[0], b[1], b[2]);
     while (fgets(line, sizeof line, f)) {
@@ -159,7 +179,8 @@ static const char *find_ci(const char *hay, size_t hlen, const char *needle) {
     if (!nlen || hlen < nlen) return NULL;
     for (size_t i = 0; i <= hlen - nlen; i++) {
         size_t k = 0;
-        while (k < nlen && tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k])) k++;
+        while (k < nlen && tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k]))
+            k++;
         if (k == nlen) return hay + i;
     }
     return NULL;
@@ -173,7 +194,11 @@ static int is_generic_title(const char *t) {
     };
     for (int i = 0; bad[i]; i++) {
         size_t l = strlen(bad[i]);
-        if (!strncasecmp(t, bad[i], l) && (bad[i][l - 1] == ' ' || t[l] == 0 || !strncasecmp(bad[i], "Moved", 5) || !strncasecmp(bad[i], "Found", 5) || !strncasecmp(bad[i], "Redirect", 8)))
+        if (!strncasecmp(t, bad[i], l) &&
+            (bad[i][l - 1] == ' ' || t[l] == 0 ||
+             !strncasecmp(bad[i], "Moved", 5) ||
+             !strncasecmp(bad[i], "Found", 5) ||
+             !strncasecmp(bad[i], "Redirect", 8)))
             return 1;
     }
     return 0;
@@ -219,45 +244,36 @@ static int extract_http_banner(const char *buf, size_t len, char *out, size_t ca
 static int build_tls_client_hello(uint8_t *pkt, size_t cap) {
     if (cap < 128) return 0;
     static const uint8_t suites[] = {
-        0xc0, 0x2f, /* TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 */
-        0xc0, 0x30, /* TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 */
-        0xc0, 0x2b, /* TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 */
-        0xc0, 0x2c, /* TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 */
-        0x00, 0x9c, /* TLS_RSA_WITH_AES_128_GCM_SHA256 */
-        0x00, 0x9d, /* TLS_RSA_WITH_AES_256_GCM_SHA384 */
-        0xc0, 0x13, /* TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA */
-        0x00, 0x2f, /* TLS_RSA_WITH_AES_128_CBC_SHA */
+        0xc0, 0x2f, 0xc0, 0x30, 0xc0, 0x2b, 0xc0, 0x2c,
+        0x00, 0x9c, 0x00, 0x9d, 0xc0, 0x13, 0x00, 0x2f,
     };
     static const uint8_t exts[] = {
-        /* supported_groups: x25519, secp256r1, secp384r1 */
         0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18,
-        /* ec_point_formats: uncompressed */
         0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,
-        /* signature_algorithms */
         0x00, 0x0d, 0x00, 0x0c, 0x00, 0x0a,
         0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x05, 0x01,
     };
     size_t pos = 0;
     pkt[pos++] = 0x16; pkt[pos++] = 0x03; pkt[pos++] = 0x01;
     size_t rec_len_pos = pos; pos += 2;
-    pkt[pos++] = 0x01; /* ClientHello */
+    pkt[pos++] = 0x01;
     size_t hs_len_pos = pos; pos += 3;
-    pkt[pos++] = 0x03; pkt[pos++] = 0x03; /* TLS 1.2 */
-    for (int i = 0; i < 32; i++) pkt[pos++] = (uint8_t)(0x41 + i); /* random */
-    pkt[pos++] = 0x00; /* session id length */
+    pkt[pos++] = 0x03; pkt[pos++] = 0x03;
+    for (int i = 0; i < 32; i++) pkt[pos++] = (uint8_t)(0x41 + i);
+    pkt[pos++] = 0x00;
     pkt[pos++] = 0x00; pkt[pos++] = (uint8_t)sizeof suites;
     memcpy(pkt + pos, suites, sizeof suites); pos += sizeof suites;
-    pkt[pos++] = 0x01; pkt[pos++] = 0x00; /* compression: null */
+    pkt[pos++] = 0x01; pkt[pos++] = 0x00;
     pkt[pos++] = 0x00; pkt[pos++] = (uint8_t)sizeof exts;
     memcpy(pkt + pos, exts, sizeof exts); pos += sizeof exts;
 
     size_t hs_body = pos - (hs_len_pos + 3);
     size_t rec_body = pos - (rec_len_pos + 2);
-    pkt[hs_len_pos] = (uint8_t)((hs_body >> 16) & 0xff);
+    pkt[hs_len_pos]     = (uint8_t)((hs_body >> 16) & 0xff);
     pkt[hs_len_pos + 1] = (uint8_t)((hs_body >> 8) & 0xff);
     pkt[hs_len_pos + 2] = (uint8_t)(hs_body & 0xff);
-    pkt[rec_len_pos] = (uint8_t)((rec_body >> 8) & 0xff);
-    pkt[rec_len_pos + 1] = (uint8_t)(rec_body & 0xff);
+    pkt[rec_len_pos]    = (uint8_t)((rec_body >> 8) & 0xff);
+    pkt[rec_len_pos + 1]= (uint8_t)(rec_body & 0xff);
     return (int)pos;
 }
 
@@ -278,7 +294,6 @@ static int extract_tls_cn(const uint8_t *raw, size_t rlen, char *out, size_t cap
         }
         pos += flen;
     }
-    /* Walk handshake messages to find Certificate (0x0b) */
     pos = 0;
     while (pos + 4 <= hlen) {
         uint8_t ht = hs[pos];
@@ -291,7 +306,6 @@ static int extract_tls_cn(const uint8_t *raw, size_t rlen, char *out, size_t cap
             size_t end = start + clen;
             if (end > hlen) end = hlen;
             if (ml && pos + ml < end) end = pos + ml;
-            /* Scan leaf cert for OID 2.5.4.3 (CN): 06 03 55 04 03 <tag> <len> <value> */
             static const uint8_t oid_cn[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
             int found = 0;
             for (size_t i = start; i + 7 < end; i++) {
@@ -311,7 +325,8 @@ static int extract_tls_cn(const uint8_t *raw, size_t rlen, char *out, size_t cap
     return 0;
 }
 
-static void extract_banner(uint16_t port, int kind, const uint8_t *buf, size_t len, char *out, size_t cap) {
+static void extract_banner(uint16_t port, int kind, const uint8_t *buf, size_t len,
+                           char *out, size_t cap) {
     out[0] = 0;
     if (!len) return;
     if (kind == 1) {
@@ -336,8 +351,8 @@ static void extract_banner(uint16_t port, int kind, const uint8_t *buf, size_t l
 
 struct bsock {
     int fd;
-    int pi;   /* index in probed[] */
-    int p;    /* index in PORTS[] */
+    int pi;
+    int p;
     size_t len;
     uint8_t buf[BUF_CAP];
 };
@@ -358,7 +373,9 @@ static void record_open(int pi, int p, int fd) {
     b->len = 0;
     if (PORTS[p].kind == 2) {
         char req[128];
-        int rl = snprintf(req, sizeof req, "GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", probed[pi].ip);
+        int rl = snprintf(req, sizeof req,
+                          "GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                          probed[pi].ips);
         if (rl > 0) (void)send(fd, req, (size_t)rl, MSG_DONTWAIT | MSG_NOSIGNAL);
     } else if (PORTS[p].kind == 3) {
         uint8_t hello[128];
@@ -377,7 +394,8 @@ static void flush_connects(struct pollfd *pf, int *pis, int *ps, int *np) {
         if (w <= 0) break;
         if (poll(pf, (nfds_t)n, (int)w) <= 0) break;
         for (int i = 0; i < n; i++) {
-            if (pf[i].fd < 0 || !(pf[i].revents & (POLLOUT | POLLERR | POLLHUP))) continue;
+            if (pf[i].fd < 0 || !(pf[i].revents & (POLLOUT | POLLERR | POLLHUP)))
+                continue;
             int err = 0;
             socklen_t l = sizeof err;
             getsockopt(pf[i].fd, SOL_SOCKET, SO_ERROR, &err, &l);
@@ -387,7 +405,8 @@ static void flush_connects(struct pollfd *pf, int *pis, int *ps, int *np) {
             left--;
         }
     }
-    for (int i = 0; i < n; i++) if (pf[i].fd >= 0) close(pf[i].fd);
+    for (int i = 0; i < n; i++)
+        if (pf[i].fd >= 0) close(pf[i].fd);
     *np = 0;
 }
 
@@ -406,15 +425,17 @@ static void drain_banners(void) {
         if (w <= 0) break;
         if (poll(pf, (nfds_t)nbanners, (int)w) <= 0) break;
         for (int i = 0; i < nbanners; i++) {
-            if (pf[i].fd < 0 || !(pf[i].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            if (pf[i].fd < 0 || !(pf[i].revents & (POLLIN | POLLERR | POLLHUP)))
+                continue;
             struct bsock *b = &banners[i];
             int done = 0;
             if (b->len < BUF_CAP) {
                 ssize_t r = recv(b->fd, b->buf + b->len, BUF_CAP - b->len, MSG_DONTWAIT);
                 if (r > 0) b->len += (size_t)r;
                 else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) done = 1;
-            } else done = 1;
-
+            } else {
+                done = 1;
+            }
             int kind = PORTS[b->p].kind;
             if (!done && kind == 1 && memchr(b->buf, '\n', b->len)) done = 1;
             if (!done && kind == 2 && find_ci((const char *)b->buf, b->len, "</title>")) done = 1;
@@ -450,12 +471,15 @@ static void probe_ports(void) {
     struct pollfd pf[CONNECT_BATCH];
     int pis[CONNECT_BATCH], ps[CONNECT_BATCH], np = 0;
     for (int i = 0; i < nprobed; i++) {
-        struct in_addr a;
-        if (inet_pton(AF_INET, probed[i].ip, &a) != 1) continue;
+        struct in_addr a = { .s_addr = htonl(probed[i].ip) };
         for (int p = 0; p < (int)NPORTS; p++) {
             int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
             if (s < 0) continue;
-            struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(PORTS[p].port), .sin_addr = a };
+            struct sockaddr_in sa = {
+                .sin_family = AF_INET,
+                .sin_port = htons(PORTS[p].port),
+                .sin_addr = a
+            };
             int rc = connect(s, (struct sockaddr *)&sa, sizeof sa);
             if (rc == 0) {
                 record_open(i, p, s);
@@ -480,17 +504,6 @@ static void probe_ports(void) {
     drain_banners();
 }
 
-static void add_unique_ip(const char *ip) {
-    struct in_addr a;
-    if (!strcmp(ip, "-") || inet_pton(AF_INET, ip, &a) != 1) return;
-    for (int i = 0; i < nprobed; i++) if (!strcmp(probed[i].ip, ip)) return;
-    if (nprobed < MAXROWS) {
-        snprintf(probed[nprobed].ip, 16, "%s", ip);
-        probed[nprobed].svc[0] = 0;
-        nprobed++;
-    }
-}
-
 static void merge_svcs(char *dst, size_t cap, const char *src) {
     if (!src || !src[0]) return;
     char tmp[512];
@@ -512,42 +525,57 @@ static void merge_svcs(char *dst, size_t cap, const char *src) {
     }
 }
 
-int main(int argc, char **argv) {
-    int noav = 0, nov = 0, noport = 0, c;
-    while ((c = getopt(argc, argv, "AVP")) != -1) {
-        if (c == 'A') noav = 1;
-        else if (c == 'V') nov = 1;
-        else if (c == 'P') noport = 1;
-        else { fprintf(stderr, "usage: netvis-enrich [-A] [-V] [-P]\n"); return 2; }
+void nv_enrich(struct nv_host *hosts, int nhosts, const struct nv_opts *opt) {
+    for (int h = 0; h < nhosts; h++) {
+        if (!hosts[h].vendor[0]) snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
+        if (!hosts[h].svc[0]) snprintf(hosts[h].svc, sizeof hosts[h].svc, "-");
     }
-    while (nrows < MAXROWS && fgets(rows[nrows].line, sizeof rows[nrows].line, stdin)) {
-        rows[nrows].line[strcspn(rows[nrows].line, "\n")] = 0;
-        char copy[2048], *f[16], *s = copy; int n = 0;
-        snprintf(copy, sizeof copy, "%s", rows[nrows].line);
-        while (n < 16) { f[n++] = s; s = strchr(s, '\t'); if (!s) break; *s++ = 0; }
-        if (n < 7) continue;
-        add_unique_ip(f[3]);
-        nrows++;
-    }
-    if (!noav) load_avahi();
-    if (!noport) probe_ports();
 
-    for (int r = 0; r < nrows; r++) {
-        char *f[16], *s = rows[r].line; int n = 0;
-        while (n < 16) { f[n++] = s; s = strchr(s, '\t'); if (!s) break; *s++ = 0; }
-        if (n < 7) continue;
-        const char *host = f[5];
-        char ven[128] = "-", svc[512] = "";
-        for (int i = 0; i < nav; i++) if (!strcmp(av[i].ip, f[3])) {
-            if (!strcmp(host, "-") && av[i].host[0]) host = av[i].host;
-            merge_svcs(svc, sizeof svc, av[i].svc);
+    if (!opt->no_avahi) load_avahi();
+
+    nprobed = 0;
+    if (!opt->no_ports) {
+        for (int h = 0; h < nhosts; h++) {
+            int seen = 0;
+            for (int i = 0; i < nprobed; i++) {
+                if (probed[i].ip == hosts[h].ip) { seen = 1; break; }
+            }
+            if (!seen && nprobed < MAXUNIQ) {
+                probed[nprobed].ip = hosts[h].ip;
+                nv_ipstr(hosts[h].ip, probed[nprobed].ips);
+                probed[nprobed].svc[0] = 0;
+                nprobed++;
+            }
         }
-        for (int i = 0; i < nprobed; i++) if (!strcmp(probed[i].ip, f[3])) {
-            merge_svcs(svc, sizeof svc, probed[i].svc);
-        }
-        if (!nov) vendor(f[4], ven, sizeof ven);
-        printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-               f[0], f[1], f[2], f[3], f[4], host, f[6], ven, svc[0] ? svc : "-");
+        probe_ports();
     }
-    return 0;
+
+    for (int h = 0; h < nhosts; h++) {
+        struct nv_host *x = &hosts[h];
+        char ipbuf[16];
+        nv_ipstr(x->ip, ipbuf);
+
+        char svc[512] = "";
+        if (!opt->no_avahi) {
+            for (int i = 0; i < nav; i++) {
+                if (!strcmp(av[i].ip, ipbuf)) {
+                    if (!strcmp(x->name, "-") && av[i].host[0])
+                        snprintf(x->name, sizeof x->name, "%s", av[i].host);
+                    merge_svcs(svc, sizeof svc, av[i].svc);
+                }
+            }
+        }
+        if (!opt->no_ports) {
+            for (int i = 0; i < nprobed; i++) {
+                if (probed[i].ip == x->ip)
+                    merge_svcs(svc, sizeof svc, probed[i].svc);
+            }
+        }
+        snprintf(x->svc, sizeof x->svc, "%s", svc[0] ? svc : "-");
+
+        if (!opt->no_vendor)
+            vendor_lookup(x->mac, x->vendor, sizeof x->vendor);
+        else
+            snprintf(x->vendor, sizeof x->vendor, "-");
+    }
 }
