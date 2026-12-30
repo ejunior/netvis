@@ -29,6 +29,13 @@ assert_rc() {
 }
 
 assert_rc "help" 0 "$BIN" -h
+help_out="$("$BIN" -h)"
+for needle in "Columns / data sources:" "iface" "addr" "vendor" "services"; do
+    case "$help_out" in
+        *"$needle"*) ;;
+        *) printf 'FAIL [help-columns]: missing %s in --help output\n' "$needle" >&2; fail=$((fail + 1)) ;;
+    esac
+done
 assert_rc "conflicting-modes" 2 "$BIN" -i -s
 assert_rc "bad-max" 2 "$BIN" -m abc
 assert_rc "bad-cidr" 2 "$BIN" notacidr

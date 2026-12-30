@@ -5,7 +5,7 @@
 #include <stdlib.h>
 
 static void print_usage(FILE *out) {
-    fprintf(out,
+    fputs(
         "Usage: netvis [OPTIONS] [CIDR...]\n"
         "\n"
         "Show a tree of local LAN and VPN nodes grouped by nested subnets.\n"
@@ -35,13 +35,29 @@ static void print_usage(FILE *out) {
         "  -a, --ascii       Use ASCII characters instead of Unicode box drawing\n"
         "  -v, --version     Print version and exit\n"
         "  -h, --help        Show this help and exit\n"
+        "\n",
+        out);
+    fputs(
+        "Columns / data sources:\n"
+        "  iface       getifaddrs(3) (active IPv4 interfaces) and /proc/net/route\n"
+        "              (VPN routes or longest-prefix CIDR match; '-' if no route)\n"
+        "  kind        'vpn' (IFF_POINTOPOINT or VPN iface prefix), 'lan', or 'none'\n"
+        "  cidr        Subnet from getifaddrs(3), /proc/net/route (VPN), or CLI args\n"
+        "  addr        (-i) Local IPv4 on iface from getifaddrs(3) ('0.0.0.0' if none)\n"
+        "  ip          (-s/-e) Local IP, TCP probes (80/443/22), and /proc/net/arp\n"
+        "  mac         (-s/-e) /sys/class/net/<iface>/address (self, L2) or /proc/net/arp\n"
+        "  host        (-s/-e) Reverse DNS (getnameinfo), then mDNS via avahi-browse (-e)\n"
+        "  self        (-s/-e) 'self' if ip matches local iface addr, else '-'\n"
+        "  vendor      (-e) IEEE OUI lookup (oui.txt) on mac, or '(random-mac)'\n"
+        "  services    (-e) avahi-browse (mDNS) + 23 TCP ports & SSH/VNC/HTTP/TLS banners\n"
         "\n"
         "Examples:\n"
         "  netvis                                  Full LAN/VPN tree (default)\n"
         "  netvis -a 10.8.0.0/24                   Check CIDR with ASCII tree\n"
         "  netvis -e | awk -F'\\t' '$2==\"vpn\"' | netvis -t\n"
         "                                          Filter VPN hosts and render tree\n"
-        "  netvis -i                               List interface and VPN routes\n");
+        "  netvis -i                               List interface and VPN routes\n",
+        out);
 }
 
 static bool select_mode(struct nv_opts *opts, enum nv_mode mode) {

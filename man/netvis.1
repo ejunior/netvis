@@ -93,6 +93,202 @@ Print version and exit.
 .TP
 .BR \-h ", " \-\-help
 Show help message and exit.
+.SH COLUMNS
+Each TSV column emitted by
+.BR \-i ,
+.BR \-s ,
+and
+.B \-e
+(and rendered by
+.B \-t
+and the default tree view) is pulled from the following sources. Unavailable values are emitted as
+.B \-
+(except
+.IR addr ,
+which uses
+.BR 0.0.0.0 ).
+.TP
+.BR iface " (" \-i ", " \-s ", " \-e )
+Interface name from
+.BR getifaddrs (3)
+(up, non-loopback IPv4 interfaces) and
+.I /proc/net/route
+(active
+.B RTF_UP
+routes for VPN interfaces, or longest-prefix match when explicit
+.I CIDR
+arguments are given). Emitted as
+.B \-
+if an explicit
+.I CIDR
+has no matching route.
+.TP
+.BR kind " (" \-i ", " \-s ", " \-e )
+Derived classification
+.RB ( lan ,
+.BR vpn ,
+or
+.BR none ).
+Classified as
+.B vpn
+if the interface has
+.B IFF_POINTOPOINT
+from
+.BR getifaddrs (3)
+or its name begins with a known VPN prefix
+.RB ( tun ,
+.BR tap ,
+.BR wg ,
+.BR tailscale ,
+.BR ppp ,
+.BR zt ,
+.BR ipsec ,
+.BR vti ,
+.BR nordlynx ,
+.BR proton ,
+.BR mullvad ,
+.BR utun );
+.B lan
+for other active interfaces;
+.B none
+when an explicit
+.I CIDR
+has no matching route.
+.TP
+.BR cidr " (" \-i ", " \-s ", " \-e )
+Subnet in
+.I network/prefix
+notation computed from the IPv4 address and netmask returned by
+.BR getifaddrs (3),
+non-default
+.RI ( prefix " > 0)"
+VPN routes in
+.IR /proc/net/route ,
+or normalized
+.I CIDR
+command-line arguments.
+.TP
+.BR addr " (" \-i )
+Local IPv4 address assigned to
+.I iface
+from
+.BR getifaddrs (3),
+or
+.B 0.0.0.0
+when
+.I kind
+is
+.B none
+or the interface has no IPv4 address.
+.TP
+.BR ip " (" \-s ", " \-e )
+Live host IPv4 address gathered from three sources: the local interface address
+.RI ( addr )
+if inside
+.IR cidr ;
+non-blocking TCP connect liveness probes to ports 80, 443, and 22 (hosts that accept or return
+.B ECONNREFUSED
+are considered up; skipped with
+.B \-n
+or when subnet size exceeds
+.BR \-m " " \fIMAX\fR);
+and complete entries
+.RB ( flags " & 0x2)"
+in
+.I /proc/net/arp
+matching
+.I iface
+and
+.IR cidr .
+Emitted as
+.B \-
+when no hosts are found.
+.TP
+.BR mac " (" \-s ", " \-e )
+Hardware MAC address. For the local host
+.RB ( self ),
+read from
+.I /sys/class/net/<iface>/address
+when
+.I /sys/class/net/<iface>/type
+is
+.B 1
+.RB ( ARPHRD_ETHER ,
+Ethernet/Wi-Fi; virtual L3 interfaces and all-zero MACs are skipped). For remote hosts, read from complete entries in
+.IR /proc/net/arp .
+Emitted as
+.B \-
+when unavailable (for example on L3 VPN tunnels).
+.TP
+.BR host " (" \-s ", " \-e )
+Hostname resolved via reverse DNS using
+.BR getnameinfo (3)
+with
+.B NI_NAMEREQD
+(skipped with
+.BR \-r ).
+During enrichment
+.RB ( \-e
+or default mode), if reverse DNS did not resolve a name, falls back to the mDNS hostname from
+.B avahi-browse \-arpt
+(IPv4 records; skipped with
+.B \-A
+or
+.BR \-E ).
+.TP
+.BR self " (" \-s ", " \-e )
+.B self
+when
+.I ip
+matches the local IPv4 address on
+.I iface
+from
+.BR getifaddrs (3),
+otherwise
+.BR \- .
+Rendered as
+.B (this host)
+in tree output.
+.TP
+.BR vendor " (" \-e )
+Hardware vendor derived from the first 3 octets (OUI) of
+.IR mac .
+If bit 1
+.RB ( 0x02 )
+of the first octet is set (IEEE 802 locally-administered bit), reported as
+.BR (random-mac) .
+Otherwise looked up in the first readable OUI database among
+.IR /usr/share/ieee-data/oui.txt ,
+.IR /var/lib/ieee-data/oui.txt ,
+and
+.IR /usr/share/hwdata/oui.txt .
+Rendered as
+.B [vendor]
+in tree output; skipped with
+.B \-V
+or
+.BR \-E .
+.TP
+.BR services " (" \-e )
+Comma-separated list of discovered services, merged and deduplicated by service name from two sources: mDNS service types announced by
+.B avahi-browse \-arpt
+(IPv4 records; skipped with
+.B \-A
+or
+.BR \-E ),
+and non-blocking TCP probes against 23 common ports (22, 23, 53, 80, 139, 443, 445, 548, 631, 1883, 3000, 3306, 3389, 5432, 5900, 6379, 8000, 8006, 8080, 8443, 9000, 9090, 9100; skipped with
+.B \-P
+or
+.BR \-E ).
+Open ports also grab banners where supported: greeting lines on SSH (22) and VNC (5900), HTML
+.B <title>
+(falling back to the HTTP
+.B Server:
+header) via
+.B "GET / HTTP/1.0"
+on HTTP ports (80, 3000, 8000, 8080, 9000, 9090), and the leaf certificate Subject Common Name (CN) via a TLS 1.2 ClientHello on TLS ports (443, 8006, 8443). Rendered as
+.B {services}
+in tree output.
 .SH EXAMPLES
 .TP
 Default full tree visualization:
@@ -110,6 +306,8 @@ List interface and VPN route subnets only:
 .I /proc/net/route
 .br
 .I /proc/net/arp
+.br
+.I /sys/class/net/<iface>/type
 .br
 .I /sys/class/net/<iface>/address
 .br

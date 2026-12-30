@@ -34,6 +34,27 @@ netvis [OPTIONS] [CIDR...]
 - `-v`, `--version` — Print version and exit
 - `-h`, `--help` — Show help and exit
 
+## Columns & Data Sources
+
+Each TSV column emitted by `-i` (4 columns), `-s` (7 columns), and `-e` (9 columns) — and rendered by `-t` and the default tree view — is pulled from the sources below. Unavailable values are emitted as `-` (except `addr`, which uses `0.0.0.0`).
+
+| Column | Modes | Tree display | Pulled from |
+| --- | --- | --- | --- |
+| `iface` | `-i`, `-s`, `-e` | `[iface]` (subnet line) | `getifaddrs(3)` (up, non-loopback IPv4 interfaces) and `/proc/net/route` (active `RTF_UP` VPN routes, or longest-prefix match for CLI `CIDR` args; `-` if no route matches) |
+| `kind` | `-i`, `-s`, `-e` | `LAN` / `VPN` / `UNREACHABLE` group | Derived from `getifaddrs(3)` (`IFF_POINTOPOINT`) and VPN interface name prefixes (`vpn`), other active interfaces (`lan`), or unmatched CLI `CIDR` args (`none`) |
+| `cidr` | `-i`, `-s`, `-e` | `network/prefix` (subnet line) | IPv4 address + netmask from `getifaddrs(3)`, non-default (`prefix > 0`) VPN routes from `/proc/net/route`, or normalized CLI `CIDR` arguments |
+| `addr` | `-i` | *(not shown)* | Local IPv4 address on `iface` from `getifaddrs(3)`, or `0.0.0.0` if `kind` is `none` or no IPv4 address is assigned |
+| `ip` | `-s`, `-e` | `ip` (host line) | Local interface IP (`addr`) if inside `cidr`; non-blocking TCP connect probes on ports 80, 443, and 22 (accept or `ECONNREFUSED`; skipped with `-n` or above `-m MAX`); and complete entries (`flags & 0x2`) in `/proc/net/arp` matching `iface` and `cidr` |
+| `mac` | `-s`, `-e` | `mac` (host line) | For `self`, `/sys/class/net/<iface>/address` when `/sys/class/net/<iface>/type` is `1` (`ARPHRD_ETHER`; skips L3 interfaces and all-zero MACs). For remote hosts, complete entries in `/proc/net/arp` |
+| `host` | `-s`, `-e` | `host` (host line) | Reverse DNS via `getnameinfo(3)` with `NI_NAMEREQD` (skipped with `-r`); if unresolved during enrichment (`-e` / default), falls back to the mDNS hostname from `avahi-browse -arpt` (IPv4 records; skipped with `-A` or `-E`) |
+| `self` | `-s`, `-e` | `(this host)` | `self` when `ip` matches the local IPv4 address on `iface` from `getifaddrs(3)`, otherwise `-` |
+| `vendor` | `-e` | `[vendor]` | First 3 octets (OUI) of `mac`: `(random-mac)` if bit 1 (`0x02`) of the first octet is set (locally-administered MAC), otherwise first readable OUI database among `/usr/share/ieee-data/oui.txt`, `/var/lib/ieee-data/oui.txt`, and `/usr/share/hwdata/oui.txt` (skipped with `-V` or `-E`) |
+| `services` | `-e` | `{services}` | Merged and deduplicated by name from `avahi-browse -arpt` mDNS service types (IPv4; skipped with `-A`/`-E`) and non-blocking TCP probes on 23 common ports (skipped with `-P`/`-E`) |
+
+Notes:
+- **VPN interface name prefixes:** `tun`, `tap`, `wg`, `tailscale`, `ppp`, `zt`, `ipsec`, `vti`, `nordlynx`, `proton`, `mullvad`, `utun` (in addition to any interface with `IFF_POINTOPOINT`).
+- **Service banners (`services`):** greeting lines on SSH (`22`) and VNC (`5900`); HTML `<title>` (falling back to HTTP `Server:`) via `GET / HTTP/1.0` on HTTP ports (`80`, `3000`, `8000`, `8080`, `9000`, `9090`); leaf certificate Subject CN via TLS 1.2 ClientHello on TLS ports (`443`, `8006`, `8443`); and port-only detection on the remaining 12 ports (`23`, `53`, `139`, `445`, `548`, `631`, `1883`, `3306`, `3389`, `5432`, `6379`, `9100`).
+
 ## Examples
 
 ```sh
