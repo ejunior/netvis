@@ -1,0 +1,8 @@
+CompileFlags:
+  Add:
+    - -std=gnu23
+    - -Wall
+    - -Wextra
+    - -Wshadow
+    - -Wstrict-prototypes
+    - -DNETVIS_VERSION="1.1.0"

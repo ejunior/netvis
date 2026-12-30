@@ -1,2 +1,5 @@
 /build/
 /netvis
+compile_commands.json
+gmon.out
+perf.data*

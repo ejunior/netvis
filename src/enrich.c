@@ -1,581 +1,963 @@
 #include "netvis.h"
 
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdckdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
-#include <unistd.h>
-#include <errno.h>
-#include <time.h>
-#include <poll.h>
 #include <sys/socket.h>
-#include <sys/resource.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-#define MAXAV 1024
-#define MAXUNIQ 4096
-#define MAXBANNERS 256
-#define CONNECT_BATCH 400
-#define BUF_CAP 4096
+static constexpr int MAX_AVAHI_ENTRIES        = 1'024;
+static constexpr int MAX_UNIQUE_IPS           = 4'096;
+static constexpr int MAX_BANNER_SOCKETS       = 256;
+static constexpr int CONNECT_BATCH_SIZE       = 400;
+static constexpr int CONNECT_TIMEOUT_MS       = 600;
+static constexpr int BANNER_TIMEOUT_MS        = 600;
+static constexpr size_t BANNER_BUF_CAP        = 4'096;
+static constexpr size_t BANNER_TEXT_MAX       = 36;
+static constexpr unsigned long NOFILE_CAP     = 4'096;
+static constexpr unsigned LOCAL_ADMIN_MAC_BIT = 0b0000'0010U;
 
-static struct { char ip[16], host[128], svc[512]; } av[MAXAV];
-static int nav;
+static constexpr uint8_t TLS_RECORD_HANDSHAKE = 0x16U;
+static constexpr uint8_t TLS_HS_CLIENT_HELLO  = 0x01U;
+static constexpr uint8_t TLS_HS_CERTIFICATE   = 0x0bU;
 
-/* kind: 0=port only, 1=server-speaks banner (SSH/VNC), 2=HTTP GET, 3=TLS 1.2 ClientHello */
-static const struct { uint16_t port; const char *name; int kind; } PORTS[] = {
-    { 22, "ssh", 1 }, { 23, "telnet", 0 }, { 53, "dns", 0 },
-    { 80, "http", 2 }, { 139, "netbios", 0 }, { 443, "https", 3 },
-    { 445, "smb", 0 }, { 548, "afp", 0 }, { 631, "ipp", 0 },
-    { 1883, "mqtt", 0 }, { 3000, "http:3000", 2 }, { 3306, "mysql", 0 },
-    { 3389, "rdp", 0 }, { 5432, "postgres", 0 }, { 5900, "vnc", 1 },
-    { 6379, "redis", 0 }, { 8000, "http:8000", 2 }, { 8006, "proxmox", 3 },
-    { 8080, "http:8080", 2 }, { 8443, "https:8443", 3 },
-    { 9000, "http:9000", 2 }, { 9090, "http:9090", 2 }, { 9100, "printer", 0 },
+enum probe_kind : int {
+    PROBE_PORT_ONLY = 0, /* report service name only */
+    PROBE_GREETING,      /* server speaks first (SSH, VNC) */
+    PROBE_HTTP,          /* send minimal HTTP/1.0 GET, parse title/Server */
+    PROBE_TLS_CERT,      /* send TLS 1.2 ClientHello, parse leaf cert CN */
 };
-#define NPORTS (sizeof PORTS / sizeof PORTS[0])
 
-static struct { uint32_t ip; char ips[16]; char svc[512]; } probed[MAXUNIQ];
-static int nprobed;
+/* Ordered largest-to-smallest alignment to minimize struct padding. */
+struct port_spec {
+    const char *name;
+    enum probe_kind kind;
+    uint16_t port;
+};
+static_assert(sizeof(struct port_spec) <= 16U);
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static const struct port_spec COMMON_PORTS[] = {
+    { "ssh",        PROBE_GREETING,  22   },
+    { "telnet",     PROBE_PORT_ONLY, 23   },
+    { "dns",        PROBE_PORT_ONLY, 53   },
+    { "http",       PROBE_HTTP,      80   },
+    { "netbios",    PROBE_PORT_ONLY, 139  },
+    { "https",      PROBE_TLS_CERT,  443  },
+    { "smb",        PROBE_PORT_ONLY, 445  },
+    { "afp",        PROBE_PORT_ONLY, 548  },
+    { "ipp",        PROBE_PORT_ONLY, 631  },
+    { "mqtt",       PROBE_PORT_ONLY, 1883 },
+    { "http:3000",  PROBE_HTTP,      3000 },
+    { "mysql",      PROBE_PORT_ONLY, 3306 },
+    { "rdp",        PROBE_PORT_ONLY, 3389 },
+    { "postgres",   PROBE_PORT_ONLY, 5432 },
+    { "vnc",        PROBE_GREETING,  5900 },
+    { "redis",      PROBE_PORT_ONLY, 6379 },
+    { "http:8000",  PROBE_HTTP,      8000 },
+    { "proxmox",    PROBE_TLS_CERT,  8006 },
+    { "http:8080",  PROBE_HTTP,      8080 },
+    { "https:8443", PROBE_TLS_CERT,  8443 },
+    { "http:9000",  PROBE_HTTP,      9000 },
+    { "http:9090",  PROBE_HTTP,      9090 },
+    { "printer",    PROBE_PORT_ONLY, 9100 },
+};
 
-static void unescape(char *s) { /* avahi \DDD decimal escapes */
-    char *o = s;
-    for (; *s; s++) {
-        if (s[0] == '\\' && isdigit((unsigned char)s[1]) &&
-            isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3])) {
-            *o++ = (char)atoi((char[]){ s[1], s[2], s[3], 0 });
-            s += 3;
-        } else {
-            *o++ = *s;
-        }
+static constexpr size_t COMMON_PORT_COUNT = NV_COUNTOF(COMMON_PORTS);
+
+struct avahi_entry {
+    char ip[NV_IP_STR_MAX];
+    char host[128];
+    char svc[NV_SVC_MAX];
+};
+
+struct avahi_cache {
+    struct avahi_entry entries[MAX_AVAHI_ENTRIES];
+    int count;
+};
+
+struct probed_host {
+    uint32_t ip;
+    char ip_text[NV_IP_STR_MAX];
+    char svc[NV_SVC_MAX];
+};
+
+struct banner_socket {
+    int fd;
+    int host_idx;
+    size_t port_idx;
+    size_t len;
+    uint8_t buf[BANNER_BUF_CAP];
+};
+
+struct probe_state {
+    struct probed_host hosts[MAX_UNIQUE_IPS];
+    int host_count;
+    struct banner_socket banners[MAX_BANNER_SOCKETS];
+    int banner_count;
+};
+
+/* ---------- Service list helpers ---------- */
+
+static bool has_service_token(const char *list, const char *token) {
+    size_t token_len = strlen(token);
+    const char *cur = list;
+    while (*cur != '\0') {
+        const char *comma = strchr(cur, ',');
+        const char *end = comma != nullptr ? comma : cur + strlen(cur);
+        const char *paren = memchr(cur, '(', (size_t)(end - cur));
+        size_t name_len = paren != nullptr ? (size_t)(paren - cur) : (size_t)(end - cur);
+        if (name_len == token_len && strncmp(cur, token, token_len) == 0)
+            return true;
+        if (comma == nullptr)
+            break;
+        cur = comma + 1;
     }
-    *o = 0;
+    return false;
 }
 
-static int has_svc_token(const char *list, const char *tok) {
-    size_t tl = strlen(tok);
-    const char *p = list;
-    while (*p) {
-        const char *c = strchr(p, ',');
-        const char *end = c ? c : p + strlen(p);
-        const char *par = memchr(p, '(', (size_t)(end - p));
-        size_t nl = par ? (size_t)(par - p) : (size_t)(end - p);
-        if (nl == tl && !strncmp(p, tok, tl)) return 1;
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
-}
-
-static void add_svc_str(char *dst, size_t cap, const char *name, const char *banner) {
-    if (has_svc_token(dst, name)) return;
-    size_t l = strlen(dst);
-    if (l >= cap - 1) return;
-    if (banner && banner[0])
-        snprintf(dst + l, cap - l, "%s%s(%s)", l ? "," : "", name, banner);
+static void append_service(char *dst, size_t cap, const char *name, const char *banner) {
+    if (has_service_token(dst, name))
+        return;
+    size_t used = strlen(dst);
+    if (used >= cap - 1U)
+        return;
+    if (banner != nullptr && banner[0] != '\0')
+        snprintf(dst + used, cap - used, "%s%s(%s)", used > 0U ? "," : "", name, banner);
     else
-        snprintf(dst + l, cap - l, "%s%s", l ? "," : "", name);
+        snprintf(dst + used, cap - used, "%s%s", used > 0U ? "," : "", name);
 }
 
-static void load_avahi(void) {
-    nav = 0;
-    FILE *p = popen("avahi-browse -arpt 2>/dev/null", "r");
-    if (!p) return;
-    char line[2048];
-    while (fgets(line, sizeof line, p)) {
-        if (line[0] != '=') continue;
-        char *f[10], *s = line;
-        int n = 0;
-        line[strcspn(line, "\n")] = 0;
-        while (n < 10 && (f[n++] = s)) {
-            s = strchr(s, ';');
-            if (s) *s++ = 0;
-            else break;
+void nv_merge_services(char *dst, size_t cap, const char *src) {
+    if (src == nullptr || src[0] == '\0')
+        return;
+
+    char copy[NV_SVC_MAX] = {};
+    snprintf(copy, sizeof copy, "%s", src);
+
+    char *cur = copy;
+    while (*cur != '\0') {
+        char *comma = strchr(cur, ',');
+        if (comma != nullptr)
+            *comma = '\0';
+
+        char token[64] = {};
+        snprintf(token, sizeof token, "%.63s", cur);
+        char *paren = strchr(token, '(');
+        if (paren != nullptr)
+            *paren = '\0';
+
+        if (token[0] != '\0' && !has_service_token(dst, token)) {
+            size_t used = strlen(dst);
+            if (used < cap - 1U)
+                snprintf(dst + used, cap - used, "%s%.510s", used > 0U ? "," : "", cur);
         }
-        if (n < 9 || strcmp(f[2], "IPv4")) continue;
-        int i;
-        for (i = 0; i < nav && strcmp(av[i].ip, f[7]); i++);
-        if (i == nav) {
-            if (nav == MAXAV) continue;
-            nav++;
-            av[i].host[0] = 0;
-            av[i].svc[0] = 0;
-            snprintf(av[i].ip, sizeof av[i].ip, "%s", f[7]);
-        }
-        unescape(f[6]);
-        if (!av[i].host[0]) snprintf(av[i].host, sizeof av[i].host, "%s", f[6]);
-        char svc[64];
-        const char *t = f[4];
-        if (*t == '_') t++;
-        snprintf(svc, sizeof svc, "%s", t);
-        char *dot = strchr(svc, '.');
-        if (dot) *dot = 0;
-        add_svc_str(av[i].svc, sizeof av[i].svc, svc, NULL);
+
+        if (comma == nullptr)
+            break;
+        cur = comma + 1;
     }
-    pclose(p);
 }
 
-static const char *ouifile(void) {
-    static const char *c[] = {
+/* ---------- Avahi / mDNS (via fork + execvp, no shell) ---------- */
+
+static void unescape_avahi(char *text) {
+    char *out = text;
+    for (const char *in = text; *in != '\0'; in++) {
+        if (in[0] == '\\' &&
+            isdigit((unsigned char)in[1]) != 0 &&
+            isdigit((unsigned char)in[2]) != 0 &&
+            isdigit((unsigned char)in[3]) != 0) {
+            int byte_val = ((in[1] - '0') * 100) + ((in[2] - '0') * 10) + (in[3] - '0');
+            *out++ = (char)byte_val;
+            in += 3;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
+static FILE *spawn_avahi_browse(pid_t *child_pid) {
+    int pipe_fds[2] = { -1, -1 };
+    if (pipe(pipe_fds) != 0)
+        return nullptr;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return nullptr;
+    }
+
+    if (pid == 0) {
+        close(pipe_fds[0]);
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0)
+            _exit(127);
+        close(pipe_fds[1]);
+
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+
+        char *const args[] = { "avahi-browse", "-arpt", nullptr };
+        execvp("avahi-browse", args);
+        _exit(127);
+    }
+
+    close(pipe_fds[1]);
+    FILE *stream = fdopen(pipe_fds[0], "r");
+    if (stream == nullptr) {
+        close(pipe_fds[0]);
+        (void)waitpid(pid, nullptr, 0);
+        return nullptr;
+    }
+
+    *child_pid = pid;
+    return stream;
+}
+
+static void load_avahi(struct avahi_cache *cache) {
+    pid_t child_pid = -1;
+    FILE *stream = spawn_avahi_browse(&child_pid);
+    if (stream == nullptr)
+        return;
+
+    char line[2048] = {};
+    while (fgets(line, sizeof line, stream) != nullptr) {
+        if (line[0] != '=')
+            continue;
+        nv_trim_eol(line, sizeof line);
+
+        char *fields[10] = {};
+        int field_count = 0;
+        char *cursor = line;
+        while (field_count < 10) {
+            fields[field_count++] = cursor;
+            cursor = strchr(cursor, ';');
+            if (cursor == nullptr)
+                break;
+            *cursor++ = '\0';
+        }
+        if (field_count < 9 || strcmp(fields[2], "IPv4") != 0)
+            continue;
+
+        int idx = 0;
+        while (idx < cache->count && strcmp(cache->entries[idx].ip, fields[7]) != 0)
+            idx++;
+        if (idx == cache->count) {
+            if (cache->count >= MAX_AVAHI_ENTRIES)
+                continue;
+            cache->count++;
+            snprintf(cache->entries[idx].ip, sizeof cache->entries[idx].ip, "%.15s", fields[7]);
+        }
+
+        struct avahi_entry *entry = &cache->entries[idx];
+        unescape_avahi(fields[6]);
+        if (entry->host[0] == '\0')
+            snprintf(entry->host, sizeof entry->host, "%.127s", fields[6]);
+
+        const char *raw_svc = fields[4][0] == '_' ? fields[4] + 1 : fields[4];
+        char svc_name[64] = {};
+        snprintf(svc_name, sizeof svc_name, "%.63s", raw_svc);
+        char *dot = strchr(svc_name, '.');
+        if (dot != nullptr)
+            *dot = '\0';
+
+        append_service(entry->svc, sizeof entry->svc, svc_name, nullptr);
+    }
+
+    fclose(stream);
+    (void)waitpid(child_pid, nullptr, 0);
+}
+
+/* ---------- IEEE OUI MAC vendor lookup ---------- */
+
+static const char *find_oui_file(void) {
+    static const char *const CANDIDATES[] = {
         "/usr/share/ieee-data/oui.txt",
         "/var/lib/ieee-data/oui.txt",
         "/usr/share/hwdata/oui.txt",
-        NULL
     };
-    for (int i = 0; c[i]; i++)
-        if (!access(c[i], R_OK)) return c[i];
-    return NULL;
-}
-
-static void vendor_lookup(const char *mac, char *out, size_t n) {
-    unsigned b[3];
-    snprintf(out, n, "-");
-    if (sscanf(mac, "%x:%x:%x", &b[0], &b[1], &b[2]) != 3) return;
-    if (b[0] & 2) { snprintf(out, n, "(random-mac)"); return; }
-    const char *file = ouifile();
-    if (!file) return;
-    FILE *f = fopen(file, "r");
-    if (!f) return;
-    char key[16], line[512];
-    snprintf(key, sizeof key, "%02X-%02X-%02X", b[0], b[1], b[2]);
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, key, 8) || !strstr(line, "(hex)")) continue;
-        char *v = strstr(line, "(hex)") + 5;
-        while (*v == ' ' || *v == '\t') v++;
-        v[strcspn(v, "\r\n")] = 0;
-        snprintf(out, n, "%s", *v ? v : "-");
-        break;
+    for (size_t i = 0; i < NV_COUNTOF(CANDIDATES); i++) {
+        if (access(CANDIDATES[i], R_OK) == 0)
+            return CANDIDATES[i];
     }
-    fclose(f);
+    return nullptr;
 }
 
-static void sanitize_banner(const char *in, size_t inlen, char *out, size_t cap) {
-    size_t j = 0;
-    int sp = 1;
-    for (size_t i = 0; i < inlen && j < cap - 1; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if (c < 0x20 || c > 0x7e) c = ' ';
-        if (c == ',' || c == '\t' || c == '(' || c == ')' || c == '{' || c == '}') c = ' ';
-        if (c == ' ') {
-            if (!sp && j < cap - 1) out[j++] = ' ';
-            sp = 1;
-        } else {
-            out[j++] = (char)c;
-            sp = 0;
+static bool parse_mac_oui(const char *mac, unsigned bytes[static 3]) {
+    const char *cursor = mac;
+    for (int idx = 0; idx < 3; idx++) {
+        char pair[3] = {};
+        if (isxdigit((unsigned char)cursor[0]) == 0 ||
+            isxdigit((unsigned char)cursor[1]) == 0) {
+            return false;
+        }
+        pair[0] = cursor[0];
+        pair[1] = cursor[1];
+        pair[2] = '\0';
+
+        uint32_t value = 0U;
+        if (!nv_parse_u32_base(pair, 16, &value))
+            return false;
+        bytes[idx] = value;
+
+        cursor += 2;
+        if (idx < 2) {
+            if (*cursor != ':')
+                return false;
+            cursor++;
         }
     }
-    while (j > 0 && out[j - 1] == ' ') j--;
-    out[j] = 0;
+    return true;
 }
 
-static const char *find_ci(const char *hay, size_t hlen, const char *needle) {
-    size_t nlen = strlen(needle);
-    if (!nlen || hlen < nlen) return NULL;
-    for (size_t i = 0; i <= hlen - nlen; i++) {
+static void lookup_mac_vendor(const char *mac, char out[static NV_VENDOR_MAX]) {
+    snprintf(out, NV_VENDOR_MAX, "-");
+
+    unsigned bytes[3] = {};
+    if (!parse_mac_oui(mac, bytes))
+        return;
+
+    /* IEEE 802 bit 1 (0b0000'0010) marks locally-administered / random MACs. */
+    if ((bytes[0] & LOCAL_ADMIN_MAC_BIT) != 0U) {
+        snprintf(out, NV_VENDOR_MAX, "(random-mac)");
+        return;
+    }
+
+    const char *path = find_oui_file();
+    if (path == nullptr)
+        return;
+
+    FILE *file = fopen(path, "r");
+    if (file == nullptr)
+        return;
+
+    char prefix[16] = {};
+    char line[512] = {};
+    snprintf(prefix, sizeof prefix, "%02X-%02X-%02X", bytes[0], bytes[1], bytes[2]);
+
+    while (fgets(line, sizeof line, file) != nullptr) {
+        if (strncmp(line, prefix, 8) != 0)
+            continue;
+        char *marker = strstr(line, "(hex)");
+        if (marker == nullptr)
+            continue;
+
+        char *vendor = marker + 5;
+        while (*vendor == ' ' || *vendor == '\t')
+            vendor++;
+        nv_trim_eol(vendor, sizeof line - (size_t)(vendor - line));
+        snprintf(out, NV_VENDOR_MAX, "%.127s", vendor[0] != '\0' ? vendor : "-");
+        break;
+    }
+
+    fclose(file);
+}
+
+/* ---------- Banner sanitization and extraction ---------- */
+
+void nv_sanitize_banner(const char *in, size_t in_len, char *out, size_t cap) {
+    if (cap == 0U)
+        return;
+
+    size_t out_len = 0;
+    bool prev_space = true;
+
+    for (size_t i = 0; i < in_len && out_len < cap - 1U; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch < 0x20U || ch > 0x7eU)
+            ch = ' ';
+        if (ch == ',' || ch == '\t' || ch == '(' || ch == ')' || ch == '{' || ch == '}')
+            ch = ' ';
+
+        if (ch == ' ') {
+            if (!prev_space)
+                out[out_len++] = ' ';
+            prev_space = true;
+        } else {
+            out[out_len++] = (char)ch;
+            prev_space = false;
+        }
+    }
+
+    while (out_len > 0U && out[out_len - 1U] == ' ')
+        out_len--;
+    out[out_len] = '\0';
+}
+
+static const char *find_case_insensitive(const char *hay, size_t hay_len, const char *needle) {
+    size_t needle_len = strlen(needle);
+    if (needle_len == 0U || hay_len < needle_len)
+        return nullptr;
+
+    for (size_t i = 0; i <= hay_len - needle_len; i++) {
         size_t k = 0;
-        while (k < nlen && tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k]))
+        while (k < needle_len &&
+               tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k])) {
             k++;
-        if (k == nlen) return hay + i;
+        }
+        if (k == needle_len)
+            return hay + i;
     }
-    return NULL;
+    return nullptr;
 }
 
-static int is_generic_title(const char *t) {
-    if (!t[0]) return 1;
-    static const char *bad[] = {
-        "301 ", "302 ", "307 ", "308 ", "400 ", "401 ", "403 ", "404 ",
-        "Moved", "Found", "Redirect", "301", "302", "401", "403", "404", NULL
+static bool is_generic_http_title(const char *title) {
+    if (title[0] == '\0')
+        return true;
+
+    static const char *const PREFIX_WORDS[] = { "Moved", "Found", "Redirect" };
+    for (size_t i = 0; i < NV_COUNTOF(PREFIX_WORDS); i++) {
+        if (strncasecmp(title, PREFIX_WORDS[i], strlen(PREFIX_WORDS[i])) == 0)
+            return true;
+    }
+
+    static const char *const ERROR_CODES[] = {
+        "301", "302", "307", "308", "400", "401", "403", "404",
     };
-    for (int i = 0; bad[i]; i++) {
-        size_t l = strlen(bad[i]);
-        if (!strncasecmp(t, bad[i], l) &&
-            (bad[i][l - 1] == ' ' || t[l] == 0 ||
-             !strncasecmp(bad[i], "Moved", 5) ||
-             !strncasecmp(bad[i], "Found", 5) ||
-             !strncasecmp(bad[i], "Redirect", 8)))
-            return 1;
+    for (size_t i = 0; i < NV_COUNTOF(ERROR_CODES); i++) {
+        size_t len = strlen(ERROR_CODES[i]);
+        if (strncmp(title, ERROR_CODES[i], len) == 0 && (title[len] == '\0' || title[len] == ' '))
+            return true;
     }
-    return 0;
+
+    return false;
 }
 
-static int extract_http_banner(const char *buf, size_t len, char *out, size_t cap) {
-    out[0] = 0;
-    const char *ts = find_ci(buf, len, "<title");
-    if (ts) {
-        const char *gt = memchr(ts, '>', len - (size_t)(ts - buf));
-        if (gt) {
-            gt++;
-            const char *te = find_ci(gt, len - (size_t)(gt - buf), "</title>");
-            if (te && te > gt) {
-                char tmp[64];
-                sanitize_banner(gt, (size_t)(te - gt), tmp, sizeof tmp);
-                if (!is_generic_title(tmp)) {
-                    snprintf(out, cap, "%.32s", tmp);
-                    return 1;
+bool nv_extract_http_banner(const char *buf, size_t len, char *out, size_t cap) {
+    if (cap == 0U)
+        return false;
+    out[0] = '\0';
+
+    const char *title_open = find_case_insensitive(buf, len, "<title");
+    if (title_open != nullptr) {
+        const char *tag_end = memchr(title_open, '>', len - (size_t)(title_open - buf));
+        if (tag_end != nullptr) {
+            const char *text = tag_end + 1;
+            const char *title_close = find_case_insensitive(
+                text, len - (size_t)(text - buf), "</title>");
+            if (title_close != nullptr && title_close > text) {
+                char clean[64] = {};
+                nv_sanitize_banner(text, (size_t)(title_close - text), clean, sizeof clean);
+                if (!is_generic_http_title(clean)) {
+                    snprintf(out, cap, "%.32s", clean);
+                    return true;
                 }
             }
         }
     }
-    const char *hdr_end = find_ci(buf, len, "\r\n\r\n");
-    size_t hlen = hdr_end ? (size_t)(hdr_end - buf) : len;
-    const char *p = buf;
-    while (p < buf + hlen) {
-        const char *nl = memchr(p, '\n', hlen - (size_t)(p - buf));
-        size_t ll = nl ? (size_t)(nl - p) : hlen - (size_t)(p - buf);
-        if (ll > 7 && !strncasecmp(p, "Server:", 7)) {
-            const char *v = p + 7;
-            size_t vl = ll - 7;
-            while (vl && (*v == ' ' || *v == '\t')) { v++; vl--; }
-            sanitize_banner(v, vl, out, cap);
-            return out[0] != 0;
+
+    /* Fall back to the HTTP Server header when no useful <title> exists. */
+    const char *header_end = find_case_insensitive(buf, len, "\r\n\r\n");
+    size_t header_len = header_end != nullptr ? (size_t)(header_end - buf) : len;
+
+    const char *line = buf;
+    while (line < buf + header_len) {
+        const char *nl = memchr(line, '\n', header_len - (size_t)(line - buf));
+        size_t line_len = nl != nullptr ? (size_t)(nl - line) : header_len - (size_t)(line - buf);
+        if (line_len > 7U && strncasecmp(line, "Server:", 7) == 0) {
+            const char *val = line + 7;
+            size_t val_len = line_len - 7U;
+            while (val_len > 0U && (*val == ' ' || *val == '\t')) {
+                val++;
+                val_len--;
+            }
+            nv_sanitize_banner(val, val_len, out, cap);
+            return out[0] != '\0';
         }
-        if (!nl) break;
-        p = nl + 1;
+        if (nl == nullptr)
+            break;
+        line = nl + 1;
     }
-    return 0;
+
+    return false;
 }
 
-static int build_tls_client_hello(uint8_t *pkt, size_t cap) {
-    if (cap < 128) return 0;
-    static const uint8_t suites[] = {
+static size_t build_tls_client_hello(uint8_t *pkt, size_t cap) {
+    if (cap < 128U)
+        return 0U;
+
+    static constexpr uint8_t CIPHER_SUITES[] = {
         0xc0, 0x2f, 0xc0, 0x30, 0xc0, 0x2b, 0xc0, 0x2c,
         0x00, 0x9c, 0x00, 0x9d, 0xc0, 0x13, 0x00, 0x2f,
     };
-    static const uint8_t exts[] = {
+    static constexpr uint8_t EXTENSIONS[] = {
+        /* supported_groups: x25519, secp256r1, secp384r1 */
         0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18,
+        /* ec_point_formats: uncompressed */
         0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,
+        /* signature_algorithms */
         0x00, 0x0d, 0x00, 0x0c, 0x00, 0x0a,
         0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x05, 0x01,
     };
-    size_t pos = 0;
-    pkt[pos++] = 0x16; pkt[pos++] = 0x03; pkt[pos++] = 0x01;
-    size_t rec_len_pos = pos; pos += 2;
-    pkt[pos++] = 0x01;
-    size_t hs_len_pos = pos; pos += 3;
-    pkt[pos++] = 0x03; pkt[pos++] = 0x03;
-    for (int i = 0; i < 32; i++) pkt[pos++] = (uint8_t)(0x41 + i);
-    pkt[pos++] = 0x00;
-    pkt[pos++] = 0x00; pkt[pos++] = (uint8_t)sizeof suites;
-    memcpy(pkt + pos, suites, sizeof suites); pos += sizeof suites;
-    pkt[pos++] = 0x01; pkt[pos++] = 0x00;
-    pkt[pos++] = 0x00; pkt[pos++] = (uint8_t)sizeof exts;
-    memcpy(pkt + pos, exts, sizeof exts); pos += sizeof exts;
 
-    size_t hs_body = pos - (hs_len_pos + 3);
-    size_t rec_body = pos - (rec_len_pos + 2);
-    pkt[hs_len_pos]     = (uint8_t)((hs_body >> 16) & 0xff);
-    pkt[hs_len_pos + 1] = (uint8_t)((hs_body >> 8) & 0xff);
-    pkt[hs_len_pos + 2] = (uint8_t)(hs_body & 0xff);
-    pkt[rec_len_pos]    = (uint8_t)((rec_body >> 8) & 0xff);
-    pkt[rec_len_pos + 1]= (uint8_t)(rec_body & 0xff);
-    return (int)pos;
+    size_t pos = 0;
+    pkt[pos++] = TLS_RECORD_HANDSHAKE;
+    pkt[pos++] = 0x03U;
+    pkt[pos++] = 0x01U;
+    size_t record_len_pos = pos;
+    pos += 2;
+
+    pkt[pos++] = TLS_HS_CLIENT_HELLO;
+    size_t hs_len_pos = pos;
+    pos += 3;
+
+    pkt[pos++] = 0x03U; /* TLS 1.2 */
+    pkt[pos++] = 0x03U;
+    for (uint8_t i = 0; i < 32U; i++)
+        pkt[pos++] = (uint8_t)(0x41U + i);
+
+    pkt[pos++] = 0x00U; /* empty session ID */
+    pkt[pos++] = 0x00U;
+    pkt[pos++] = (uint8_t)sizeof CIPHER_SUITES;
+    memcpy(pkt + pos, CIPHER_SUITES, sizeof CIPHER_SUITES);
+    pos += sizeof CIPHER_SUITES;
+
+    pkt[pos++] = 0x01U; /* compression: null */
+    pkt[pos++] = 0x00U;
+
+    pkt[pos++] = 0x00U;
+    pkt[pos++] = (uint8_t)sizeof EXTENSIONS;
+    memcpy(pkt + pos, EXTENSIONS, sizeof EXTENSIONS);
+    pos += sizeof EXTENSIONS;
+
+    size_t hs_body_len = pos - (hs_len_pos + 3U);
+    size_t record_body_len = pos - (record_len_pos + 2U);
+    pkt[hs_len_pos]          = (uint8_t)((hs_body_len >> 16U) & 0xffU);
+    pkt[hs_len_pos + 1U]     = (uint8_t)((hs_body_len >> 8U) & 0xffU);
+    pkt[hs_len_pos + 2U]     = (uint8_t)(hs_body_len & 0xffU);
+    pkt[record_len_pos]      = (uint8_t)((record_body_len >> 8U) & 0xffU);
+    pkt[record_len_pos + 1U] = (uint8_t)(record_body_len & 0xffU);
+    return pos;
 }
 
-static int extract_tls_cn(const uint8_t *raw, size_t rlen, char *out, size_t cap) {
-    out[0] = 0;
-    uint8_t hs[BUF_CAP];
-    size_t hlen = 0, pos = 0;
-    while (pos + 5 <= rlen) {
-        uint8_t rtype = raw[pos];
-        size_t flen = ((size_t)raw[pos + 3] << 8) | raw[pos + 4];
-        pos += 5;
-        if (pos + flen > rlen) flen = rlen - pos;
-        if (rtype == 0x16) {
-            size_t copy = flen;
-            if (hlen + copy > sizeof hs) copy = sizeof hs - hlen;
-            memcpy(hs + hlen, raw + pos, copy);
-            hlen += copy;
+static size_t read_u16_be(const uint8_t *buf) {
+    return ((size_t)buf[0] << 8U) | (size_t)buf[1];
+}
+
+static size_t read_u24_be(const uint8_t *buf) {
+    return ((size_t)buf[0] << 16U) | ((size_t)buf[1] << 8U) | (size_t)buf[2];
+}
+
+bool nv_extract_tls_cn(const uint8_t *raw, size_t raw_len, char *out, size_t cap) {
+    if (cap == 0U)
+        return false;
+    out[0] = '\0';
+    if (raw == nullptr)
+        return false;
+
+    if (raw_len > BANNER_BUF_CAP)
+        raw_len = BANNER_BUF_CAP;
+
+    /* Reassemble handshake payload bytes across TLS record boundaries. */
+    uint8_t hs[BANNER_BUF_CAP] = {};
+    size_t hs_len = 0;
+    size_t pos = 0;
+    size_t hdr_end = 0;
+    while (!ckd_add(&hdr_end, pos, 5U) && hdr_end <= raw_len && pos < BANNER_BUF_CAP) {
+        // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
+        uint8_t record_type = raw[pos];
+        size_t frag_len = read_u16_be(raw + pos + 3U);
+        pos = hdr_end;
+
+        size_t rec_end = 0;
+        if (ckd_add(&rec_end, pos, frag_len) || rec_end > raw_len)
+            frag_len = raw_len - pos;
+
+        if (record_type == TLS_RECORD_HANDSHAKE) {
+            size_t copy_len = frag_len;
+            if (copy_len > sizeof hs - hs_len)
+                copy_len = sizeof hs - hs_len;
+            memcpy(hs + hs_len, raw + pos, copy_len);
+            hs_len += copy_len;
         }
-        pos += flen;
+        pos += frag_len;
     }
+
+    /* Locate the Certificate handshake message and scan the leaf cert for Subject CN. */
     pos = 0;
-    while (pos + 4 <= hlen) {
-        uint8_t ht = hs[pos];
-        size_t ml = ((size_t)hs[pos + 1] << 16) | ((size_t)hs[pos + 2] << 8) | hs[pos + 3];
-        pos += 4;
-        if (ht == 0x0b) {
-            if (pos + 6 > hlen) return 0;
-            size_t clen = ((size_t)hs[pos + 3] << 16) | ((size_t)hs[pos + 4] << 8) | hs[pos + 5];
-            size_t start = pos + 6;
-            size_t end = start + clen;
-            if (end > hlen) end = hlen;
-            if (ml && pos + ml < end) end = pos + ml;
-            static const uint8_t oid_cn[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
-            int found = 0;
-            for (size_t i = start; i + 7 < end; i++) {
-                if (memcmp(hs + i, oid_cn, 5) != 0) continue;
-                uint8_t tag = hs[i + 5];
-                uint8_t vlen = hs[i + 6];
-                if (tag != 0x0c && tag != 0x13 && tag != 0x14 && tag != 0x16) continue;
-                if (vlen < 1 || vlen > 64 || i + 7 + vlen > end) continue;
-                sanitize_banner((const char *)(hs + i + 7), vlen, out, cap);
-                if (out[0]) found = 1;
+    while (!ckd_add(&hdr_end, pos, 4U) && hdr_end <= hs_len) {
+        uint8_t hs_type = hs[pos];
+        size_t msg_len = read_u24_be(hs + pos + 1U);
+        pos = hdr_end;
+
+        if (hs_type == TLS_HS_CERTIFICATE) {
+            size_t start = 0;
+            if (ckd_add(&start, pos, 6U) || start > hs_len)
+                return false;
+
+            size_t cert_len = read_u24_be(hs + pos + 3U);
+            size_t end = 0;
+            if (ckd_add(&end, start, cert_len) || end > hs_len)
+                end = hs_len;
+
+            size_t msg_end = 0;
+            if (msg_len > 0U && !ckd_add(&msg_end, pos, msg_len) && msg_end < end)
+                end = msg_end;
+
+            static constexpr uint8_t OID_COMMON_NAME[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
+            bool found = false;
+            size_t min_end = 0;
+            for (size_t i = start; !ckd_add(&min_end, i, 8U) && min_end <= end; i++) {
+                if (memcmp(hs + i, OID_COMMON_NAME, sizeof OID_COMMON_NAME) != 0)
+                    continue;
+                uint8_t tag = hs[i + 5U];
+                uint8_t val_len = hs[i + 6U];
+                bool is_string_tag = (tag == 0x0cU || tag == 0x13U || tag == 0x14U || tag == 0x16U);
+                if (!is_string_tag || val_len < 1U || val_len > 64U)
+                    continue;
+
+                size_t attr_end = 0;
+                if (ckd_add(&attr_end, i, 7U + (size_t)val_len) || attr_end > end)
+                    continue;
+
+                /* Subject CN follows Issuer CN, so keep updating with the latest match. */
+                nv_sanitize_banner((const char *)(hs + i + 7U), val_len, out, cap);
+                if (out[0] != '\0')
+                    found = true;
             }
             return found;
         }
-        if (pos + ml > hlen) break;
-        pos += ml;
+
+        size_t next_pos = 0;
+        if (ckd_add(&next_pos, pos, msg_len) || next_pos > hs_len)
+            break;
+        pos = next_pos;
     }
-    return 0;
+
+    return false;
 }
 
-static void extract_banner(uint16_t port, int kind, const uint8_t *buf, size_t len,
+static void extract_banner(const struct port_spec *spec, const uint8_t *buf, size_t len,
                            char *out, size_t cap) {
-    out[0] = 0;
-    if (!len) return;
-    if (kind == 1) {
-        const char *s = (const char *)buf;
-        size_t l = len;
-        const char *nl = memchr(s, '\n', l);
-        if (nl) l = (size_t)(nl - s);
-        if (l && s[l - 1] == '\r') l--;
-        if (port == 22) {
-            if (l > 8 && !strncmp(s, "SSH-2.0-", 8)) { s += 8; l -= 8; }
-            else if (l > 9 && !strncmp(s, "SSH-1.99-", 9)) { s += 9; l -= 9; }
-            const char *sp = memchr(s, ' ', l);
-            if (sp) l = (size_t)(sp - s);
+    out[0] = '\0';
+    if (len == 0U)
+        return;
+
+    switch (spec->kind) {
+    case PROBE_GREETING: {
+        const char *text = (const char *)buf;
+        size_t line_len = len;
+        const char *nl = memchr(text, '\n', line_len);
+        if (nl != nullptr)
+            line_len = (size_t)(nl - text);
+        if (line_len > 0U && text[line_len - 1U] == '\r')
+            line_len--;
+
+        if (spec->port == 22) {
+            if (line_len > 8U && strncmp(text, "SSH-2.0-", 8) == 0) {
+                text += 8;
+                line_len -= 8U;
+            } else if (line_len > 9U && strncmp(text, "SSH-1.99-", 9) == 0) {
+                text += 9;
+                line_len -= 9U;
+            }
+            const char *space = memchr(text, ' ', line_len);
+            if (space != nullptr)
+                line_len = (size_t)(space - text);
         }
-        sanitize_banner(s, l, out, cap);
-    } else if (kind == 2) {
-        extract_http_banner((const char *)buf, len, out, cap);
-    } else if (kind == 3) {
-        extract_tls_cn(buf, len, out, cap);
+        nv_sanitize_banner(text, line_len, out, cap);
+        break;
+    }
+    case PROBE_HTTP:
+        (void)nv_extract_http_banner((const char *)buf, len, out, cap);
+        break;
+    case PROBE_TLS_CERT:
+        (void)nv_extract_tls_cn(buf, len, out, cap);
+        break;
+    case PROBE_PORT_ONLY:
+        break;
     }
 }
 
-struct bsock {
-    int fd;
-    int pi;
-    int p;
-    size_t len;
-    uint8_t buf[BUF_CAP];
-};
+/* ---------- Non-blocking TCP port & banner probing ---------- */
 
-static struct bsock banners[MAXBANNERS];
-static int nbanners;
+static void queue_open_port(struct probe_state *state, int host_idx, size_t port_idx, int fd) {
+    const struct port_spec *spec = &COMMON_PORTS[port_idx];
+    struct probed_host *host = &state->hosts[host_idx];
 
-static void record_open(int pi, int p, int fd) {
-    if (PORTS[p].kind == 0 || nbanners >= MAXBANNERS) {
+    if (spec->kind == PROBE_PORT_ONLY || state->banner_count >= MAX_BANNER_SOCKETS) {
         close(fd);
-        add_svc_str(probed[pi].svc, sizeof probed[pi].svc, PORTS[p].name, NULL);
+        append_service(host->svc, sizeof host->svc, spec->name, nullptr);
         return;
     }
-    struct bsock *b = &banners[nbanners++];
-    b->fd = fd;
-    b->pi = pi;
-    b->p = p;
-    b->len = 0;
-    if (PORTS[p].kind == 2) {
-        char req[128];
-        int rl = snprintf(req, sizeof req,
-                          "GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                          probed[pi].ips);
-        if (rl > 0) (void)send(fd, req, (size_t)rl, MSG_DONTWAIT | MSG_NOSIGNAL);
-    } else if (PORTS[p].kind == 3) {
-        uint8_t hello[128];
-        int hl = build_tls_client_hello(hello, sizeof hello);
-        if (hl > 0) (void)send(fd, hello, (size_t)hl, MSG_DONTWAIT | MSG_NOSIGNAL);
+
+    struct banner_socket *bsock = &state->banners[state->banner_count++];
+    bsock->fd = fd;
+    bsock->host_idx = host_idx;
+    bsock->port_idx = port_idx;
+    bsock->len = 0;
+
+    if (spec->kind == PROBE_HTTP) {
+        char req[128] = {};
+        int req_len = snprintf(req, sizeof req,
+                               "GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                               host->ip_text);
+        if (req_len > 0)
+            (void)send(fd, req, (size_t)req_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } else if (spec->kind == PROBE_TLS_CERT) {
+        uint8_t hello[128] = {};
+        size_t hello_len = build_tls_client_hello(hello, sizeof hello);
+        if (hello_len > 0U)
+            (void)send(fd, hello, hello_len, MSG_DONTWAIT | MSG_NOSIGNAL);
     }
 }
 
-static void flush_connects(struct pollfd *pf, int *pis, int *ps, int *np) {
-    int n = *np;
-    if (!n) return;
-    long end = now_ms() + 600;
-    int left = n;
-    while (left > 0) {
-        long w = end - now_ms();
-        if (w <= 0) break;
-        if (poll(pf, (nfds_t)n, (int)w) <= 0) break;
-        for (int i = 0; i < n; i++) {
-            if (pf[i].fd < 0 || !(pf[i].revents & (POLLOUT | POLLERR | POLLHUP)))
+static void flush_connect_batch(struct probe_state *state, struct pollfd *fds,
+                                const int *host_idxs, const size_t *port_idxs,
+                                int *batch_count) {
+    int total = *batch_count;
+    if (total == 0)
+        return;
+
+    long deadline = nv_now_ms() + CONNECT_TIMEOUT_MS;
+    int pending = total;
+    constexpr unsigned READY_MASK = (unsigned)POLLOUT | (unsigned)POLLERR | (unsigned)POLLHUP;
+
+    while (pending > 0) {
+        long remaining = deadline - nv_now_ms();
+        if (remaining <= 0)
+            break;
+        if (poll(fds, (nfds_t)total, (int)remaining) <= 0)
+            break;
+
+        for (int i = 0; i < total; i++) {
+            if (fds[i].fd < 0 || (((unsigned)fds[i].revents) & READY_MASK) == 0U)
                 continue;
-            int err = 0;
-            socklen_t l = sizeof err;
-            getsockopt(pf[i].fd, SOL_SOCKET, SO_ERROR, &err, &l);
-            if (err == 0) record_open(pis[i], ps[i], pf[i].fd);
-            else close(pf[i].fd);
-            pf[i].fd = -1;
-            left--;
+
+            int sock_err = 0;
+            socklen_t err_len = sizeof sock_err;
+            getsockopt(fds[i].fd, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
+
+            if (sock_err == 0)
+                queue_open_port(state, host_idxs[i], port_idxs[i], fds[i].fd);
+            else
+                close(fds[i].fd);
+
+            fds[i].fd = -1;
+            pending--;
         }
     }
-    for (int i = 0; i < n; i++)
-        if (pf[i].fd >= 0) close(pf[i].fd);
-    *np = 0;
+
+    for (int i = 0; i < total; i++) {
+        if (fds[i].fd >= 0)
+            close(fds[i].fd);
+    }
+    *batch_count = 0;
 }
 
-static void drain_banners(void) {
-    if (!nbanners) return;
-    struct pollfd pf[MAXBANNERS];
-    int active = nbanners;
-    for (int i = 0; i < nbanners; i++) {
-        pf[i].fd = banners[i].fd;
-        pf[i].events = POLLIN;
-        pf[i].revents = 0;
+static bool banner_is_complete(const struct banner_socket *bsock) {
+    enum probe_kind kind = COMMON_PORTS[bsock->port_idx].kind;
+    if (kind == PROBE_GREETING)
+        return memchr(bsock->buf, '\n', bsock->len) != nullptr;
+    if (kind == PROBE_HTTP)
+        return find_case_insensitive((const char *)bsock->buf, bsock->len, "</title>") != nullptr;
+    if (kind == PROBE_TLS_CERT) {
+        char cn[40] = {};
+        return nv_extract_tls_cn(bsock->buf, bsock->len, cn, sizeof cn);
     }
-    long end = now_ms() + 600;
+    return true;
+}
+
+static void drain_banners(struct probe_state *state) {
+    if (state->banner_count == 0)
+        return;
+
+    struct pollfd fds[MAX_BANNER_SOCKETS] = {};
+    int active = state->banner_count;
+    for (int i = 0; i < state->banner_count; i++)
+        fds[i] = (struct pollfd){ .fd = state->banners[i].fd, .events = POLLIN };
+
+    long deadline = nv_now_ms() + BANNER_TIMEOUT_MS;
+    constexpr unsigned READ_MASK = (unsigned)POLLIN | (unsigned)POLLERR | (unsigned)POLLHUP;
+
     while (active > 0) {
-        long w = end - now_ms();
-        if (w <= 0) break;
-        if (poll(pf, (nfds_t)nbanners, (int)w) <= 0) break;
-        for (int i = 0; i < nbanners; i++) {
-            if (pf[i].fd < 0 || !(pf[i].revents & (POLLIN | POLLERR | POLLHUP)))
+        long remaining = deadline - nv_now_ms();
+        if (remaining <= 0)
+            break;
+        if (poll(fds, (nfds_t)state->banner_count, (int)remaining) <= 0)
+            break;
+
+        for (int i = 0; i < state->banner_count; i++) {
+            if (fds[i].fd < 0 || (((unsigned)fds[i].revents) & READ_MASK) == 0U)
                 continue;
-            struct bsock *b = &banners[i];
-            int done = 0;
-            if (b->len < BUF_CAP) {
-                ssize_t r = recv(b->fd, b->buf + b->len, BUF_CAP - b->len, MSG_DONTWAIT);
-                if (r > 0) b->len += (size_t)r;
-                else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) done = 1;
+
+            struct banner_socket *bsock = &state->banners[i];
+            bool done = false;
+
+            if (bsock->len < BANNER_BUF_CAP) {
+                ssize_t got = recv(bsock->fd, bsock->buf + bsock->len,
+                                   BANNER_BUF_CAP - bsock->len, MSG_DONTWAIT);
+                if (got > 0)
+                    bsock->len += (size_t)got;
+                else if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                    done = true;
             } else {
-                done = 1;
+                done = true;
             }
-            int kind = PORTS[b->p].kind;
-            if (!done && kind == 1 && memchr(b->buf, '\n', b->len)) done = 1;
-            if (!done && kind == 2 && find_ci((const char *)b->buf, b->len, "</title>")) done = 1;
-            if (!done && kind == 3) {
-                char tmp[40];
-                if (extract_tls_cn(b->buf, b->len, tmp, sizeof tmp)) done = 1;
-            }
+
+            if (!done && banner_is_complete(bsock))
+                done = true;
+
             if (done) {
-                close(b->fd);
-                b->fd = -1;
-                pf[i].fd = -1;
+                close(bsock->fd);
+                bsock->fd = -1;
+                fds[i].fd = -1;
                 active--;
             }
         }
     }
-    for (int i = 0; i < nbanners; i++) {
-        struct bsock *b = &banners[i];
-        if (b->fd >= 0) close(b->fd);
-        char ban[36];
-        extract_banner(PORTS[b->p].port, PORTS[b->p].kind, b->buf, b->len, ban, sizeof ban);
-        add_svc_str(probed[b->pi].svc, sizeof probed[b->pi].svc, PORTS[b->p].name, ban);
+
+    for (int i = 0; i < state->banner_count; i++) {
+        struct banner_socket *bsock = &state->banners[i];
+        if (bsock->fd >= 0) {
+            close(bsock->fd);
+            bsock->fd = -1;
+        }
+        const struct port_spec *spec = &COMMON_PORTS[bsock->port_idx];
+        char banner[BANNER_TEXT_MAX] = {};
+        extract_banner(spec, bsock->buf, bsock->len, banner, sizeof banner);
+        struct probed_host *host = &state->hosts[bsock->host_idx];
+        append_service(host->svc, sizeof host->svc, spec->name, banner);
     }
-    nbanners = 0;
+
+    state->banner_count = 0;
 }
 
-static void probe_ports(void) {
-    if (!nprobed) return;
-    struct rlimit rl;
-    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) {
-        rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
-    struct pollfd pf[CONNECT_BATCH];
-    int pis[CONNECT_BATCH], ps[CONNECT_BATCH], np = 0;
-    for (int i = 0; i < nprobed; i++) {
-        struct in_addr a = { .s_addr = htonl(probed[i].ip) };
-        for (int p = 0; p < (int)NPORTS; p++) {
-            int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-            if (s < 0) continue;
-            struct sockaddr_in sa = {
+static void probe_all_ports(struct probe_state *state) {
+    if (state->host_count == 0)
+        return;
+
+    nv_raise_nofile_limit(NOFILE_CAP);
+
+    struct pollfd fds[CONNECT_BATCH_SIZE] = {};
+    int host_idxs[CONNECT_BATCH_SIZE] = {};
+    size_t port_idxs[CONNECT_BATCH_SIZE] = {};
+    int batch_count = 0;
+
+    for (int h = 0; h < state->host_count; h++) {
+        struct in_addr ip_addr = { .s_addr = htonl(state->hosts[h].ip) };
+        for (size_t p = 0; p < COMMON_PORT_COUNT; p++) {
+            int sock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            if (sock < 0)
+                continue;
+
+            struct sockaddr_in addr = {
                 .sin_family = AF_INET,
-                .sin_port = htons(PORTS[p].port),
-                .sin_addr = a
+                .sin_port = htons(COMMON_PORTS[p].port),
+                .sin_addr = ip_addr,
             };
-            int rc = connect(s, (struct sockaddr *)&sa, sizeof sa);
+
+            int rc = connect(sock, (const struct sockaddr *)&addr, sizeof addr);
             if (rc == 0) {
-                record_open(i, p, s);
+                queue_open_port(state, h, p, sock);
             } else if (errno == EINPROGRESS) {
-                pf[np].fd = s;
-                pf[np].events = POLLOUT;
-                pf[np].revents = 0;
-                pis[np] = i;
-                ps[np] = p;
-                np++;
-                if (np == CONNECT_BATCH) flush_connects(pf, pis, ps, &np);
+                fds[batch_count] = (struct pollfd){ .fd = sock, .events = POLLOUT };
+                host_idxs[batch_count] = h;
+                port_idxs[batch_count] = p;
+                batch_count++;
+                if (batch_count == CONNECT_BATCH_SIZE)
+                    flush_connect_batch(state, fds, host_idxs, port_idxs, &batch_count);
             } else {
-                close(s);
+                close(sock);
             }
-            if (nbanners >= MAXBANNERS - 16) {
-                flush_connects(pf, pis, ps, &np);
-                drain_banners();
+
+            if (state->banner_count >= MAX_BANNER_SOCKETS - 16) {
+                flush_connect_batch(state, fds, host_idxs, port_idxs, &batch_count);
+                drain_banners(state);
             }
         }
     }
-    flush_connects(pf, pis, ps, &np);
-    drain_banners();
+
+    flush_connect_batch(state, fds, host_idxs, port_idxs, &batch_count);
+    drain_banners(state);
 }
 
-static void merge_svcs(char *dst, size_t cap, const char *src) {
-    if (!src || !src[0]) return;
-    char tmp[512];
-    snprintf(tmp, sizeof tmp, "%s", src);
-    char *s = tmp;
-    while (*s) {
-        char *c = strchr(s, ',');
-        if (c) *c = 0;
-        char tok[64];
-        snprintf(tok, sizeof tok, "%.63s", s);
-        char *par = strchr(tok, '(');
-        if (par) *par = 0;
-        if (tok[0] && !has_svc_token(dst, tok)) {
-            size_t l = strlen(dst);
-            if (l < cap - 1) snprintf(dst + l, cap - l, "%s%.510s", l ? "," : "", s);
+static void collect_unique_hosts(struct probe_state *state,
+                                 const struct nv_host *hosts, int host_count) {
+    for (int h = 0; h < host_count; h++) {
+        bool seen = false;
+        for (int i = 0; i < state->host_count; i++) {
+            if (state->hosts[i].ip == hosts[h].ip) {
+                seen = true;
+                break;
+            }
         }
-        if (!c) break;
-        s = c + 1;
+        if (seen || state->host_count >= MAX_UNIQUE_IPS)
+            continue;
+
+        struct probed_host *entry = &state->hosts[state->host_count++];
+        entry->ip = hosts[h].ip;
+        (void)nv_ipstr(hosts[h].ip, entry->ip_text);
+        entry->svc[0] = '\0';
     }
 }
 
-void nv_enrich(struct nv_host *hosts, int nhosts, const struct nv_opts *opt) {
-    for (int h = 0; h < nhosts; h++) {
-        if (!hosts[h].vendor[0]) snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
-        if (!hosts[h].svc[0]) snprintf(hosts[h].svc, sizeof hosts[h].svc, "-");
+void nv_enrich(struct nv_host *hosts, int host_count, const struct nv_opts *opts) {
+    for (int h = 0; h < host_count; h++) {
+        if (hosts[h].vendor[0] == '\0')
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
+        if (hosts[h].svc[0] == '\0')
+            snprintf(hosts[h].svc, sizeof hosts[h].svc, "-");
     }
 
-    if (!opt->no_avahi) load_avahi();
-
-    nprobed = 0;
-    if (!opt->no_ports) {
-        for (int h = 0; h < nhosts; h++) {
-            int seen = 0;
-            for (int i = 0; i < nprobed; i++) {
-                if (probed[i].ip == hosts[h].ip) { seen = 1; break; }
-            }
-            if (!seen && nprobed < MAXUNIQ) {
-                probed[nprobed].ip = hosts[h].ip;
-                nv_ipstr(hosts[h].ip, probed[nprobed].ips);
-                probed[nprobed].svc[0] = 0;
-                nprobed++;
-            }
-        }
-        probe_ports();
+    struct avahi_cache *avahi = nullptr;
+    if (!opts->no_avahi) {
+        avahi = calloc(1, sizeof *avahi);
+        if (avahi != nullptr)
+            load_avahi(avahi);
     }
 
-    for (int h = 0; h < nhosts; h++) {
-        struct nv_host *x = &hosts[h];
-        char ipbuf[16];
-        nv_ipstr(x->ip, ipbuf);
+    struct probe_state *probes = nullptr;
+    if (!opts->no_ports) {
+        probes = calloc(1, sizeof *probes);
+        if (probes != nullptr) {
+            collect_unique_hosts(probes, hosts, host_count);
+            probe_all_ports(probes);
+        }
+    }
 
-        char svc[512] = "";
-        if (!opt->no_avahi) {
-            for (int i = 0; i < nav; i++) {
-                if (!strcmp(av[i].ip, ipbuf)) {
-                    if (!strcmp(x->name, "-") && av[i].host[0])
-                        snprintf(x->name, sizeof x->name, "%s", av[i].host);
-                    merge_svcs(svc, sizeof svc, av[i].svc);
-                }
+    for (int h = 0; h < host_count; h++) {
+        struct nv_host *host = &hosts[h];
+        char ip_buf[NV_IP_STR_MAX] = {};
+        (void)nv_ipstr(host->ip, ip_buf);
+
+        char services[NV_SVC_MAX] = {};
+        if (avahi != nullptr) {
+            for (int i = 0; i < avahi->count; i++) {
+                if (strcmp(avahi->entries[i].ip, ip_buf) != 0)
+                    continue;
+                if (strcmp(host->name, "-") == 0 && avahi->entries[i].host[0] != '\0')
+                    snprintf(host->name, sizeof host->name, "%.127s", avahi->entries[i].host);
+                nv_merge_services(services, sizeof services, avahi->entries[i].svc);
             }
         }
-        if (!opt->no_ports) {
-            for (int i = 0; i < nprobed; i++) {
-                if (probed[i].ip == x->ip)
-                    merge_svcs(svc, sizeof svc, probed[i].svc);
+        if (probes != nullptr) {
+            for (int i = 0; i < probes->host_count; i++) {
+                if (probes->hosts[i].ip == host->ip)
+                    nv_merge_services(services, sizeof services, probes->hosts[i].svc);
             }
         }
-        snprintf(x->svc, sizeof x->svc, "%s", svc[0] ? svc : "-");
 
-        if (!opt->no_vendor)
-            vendor_lookup(x->mac, x->vendor, sizeof x->vendor);
+        snprintf(host->svc, sizeof host->svc, "%s", services[0] != '\0' ? services : "-");
+
+        if (!opts->no_vendor)
+            lookup_mac_vendor(host->mac, host->vendor);
         else
-            snprintf(x->vendor, sizeof x->vendor, "-");
+            snprintf(host->vendor, sizeof host->vendor, "-");
     }
+
+    free(probes);
+    free(avahi);
 }

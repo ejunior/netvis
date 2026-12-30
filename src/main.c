@@ -1,11 +1,10 @@
 #include "netvis.h"
 
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <getopt.h>
 
-static void usage(FILE *out) {
+static void print_usage(FILE *out) {
     fprintf(out,
         "Usage: netvis [OPTIONS] [CIDR...]\n"
         "\n"
@@ -45,116 +44,158 @@ static void usage(FILE *out) {
         "  netvis -i                               List interface and VPN routes\n");
 }
 
-static int set_mode(struct nv_opts *opt, enum nv_mode m) {
-    if (opt->mode != NV_MODE_FULL && opt->mode != m) {
+static bool select_mode(struct nv_opts *opts, enum nv_mode mode) {
+    if (opts->mode != NV_MODE_FULL && opts->mode != mode) {
         fprintf(stderr, "netvis: choose only one mode (-i, -s, -e, -t)\n");
-        return -1;
+        return false;
     }
-    opt->mode = m;
+    opts->mode = mode;
+    return true;
+}
+
+static bool parse_max_hosts(const char *arg, long *out) {
+    char *end = nullptr;
+    long value = strtol(arg, &end, 10);
+    if (!arg[0] || *end != '\0' || value < 0) {
+        fprintf(stderr, "netvis: invalid --max value '%s'\n", arg);
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+/* Returns: 0 to continue execution, 1 to exit cleanly (-h/-v), -1 on error. */
+static int parse_args(int argc, char **argv, struct nv_opts *opts, int *first_cidr_idx) {
+    static const struct option long_opts[] = {
+        { "ifaces",    no_argument,       nullptr, 'i' },
+        { "scan",      no_argument,       nullptr, 's' },
+        { "enrich",    no_argument,       nullptr, 'e' },
+        { "tree",      no_argument,       nullptr, 't' },
+        { "no-probe",  no_argument,       nullptr, 'n' },
+        { "no-dns",    no_argument,       nullptr, 'r' },
+        { "max",       required_argument, nullptr, 'm' },
+        { "no-avahi",  no_argument,       nullptr, 'A' },
+        { "no-vendor", no_argument,       nullptr, 'V' },
+        { "no-ports",  no_argument,       nullptr, 'P' },
+        { "no-enrich", no_argument,       nullptr, 'E' },
+        { "ascii",     no_argument,       nullptr, 'a' },
+        { "version",   no_argument,       nullptr, 'v' },
+        { "help",      no_argument,       nullptr, 'h' },
+        { nullptr,     0,                 nullptr,  0  },
+    };
+
+    int ch;
+    while ((ch = getopt_long(argc, argv, "isetnrm:AVPEavh", long_opts, nullptr)) != -1) {
+        switch (ch) {
+        case 'i':
+            if (!select_mode(opts, NV_MODE_IFACES)) return -1;
+            break;
+        case 's':
+            if (!select_mode(opts, NV_MODE_SCAN)) return -1;
+            break;
+        case 'e':
+            if (!select_mode(opts, NV_MODE_ENRICH)) return -1;
+            break;
+        case 't':
+            if (!select_mode(opts, NV_MODE_TREE)) return -1;
+            break;
+        case 'n':
+            opts->no_probe = true;
+            break;
+        case 'r':
+            opts->no_dns = true;
+            break;
+        case 'm':
+            if (!parse_max_hosts(optarg, &opts->max_hosts)) return -1;
+            break;
+        case 'A':
+            opts->no_avahi = true;
+            break;
+        case 'V':
+            opts->no_vendor = true;
+            break;
+        case 'P':
+            opts->no_ports = true;
+            break;
+        case 'E':
+            opts->no_avahi = true;
+            opts->no_vendor = true;
+            opts->no_ports = true;
+            break;
+        case 'a':
+            opts->ascii = true;
+            break;
+        case 'v':
+            printf("netvis %s\n", NETVIS_VERSION);
+            return 1;
+        case 'h':
+            print_usage(stdout);
+            return 1;
+        default:
+            print_usage(stderr);
+            return -1;
+        }
+    }
+
+    *first_cidr_idx = optind;
     return 0;
 }
 
 int main(int argc, char **argv) {
-    struct nv_opts opt = {
+    struct nv_opts opts = {
         .mode = NV_MODE_FULL,
-        .max_hosts = 1024,
+        .max_hosts = NV_DEFAULT_MAX_HOSTS,
     };
 
-    static const struct option long_opts[] = {
-        { "ifaces",    no_argument,       NULL, 'i' },
-        { "scan",      no_argument,       NULL, 's' },
-        { "enrich",    no_argument,       NULL, 'e' },
-        { "tree",      no_argument,       NULL, 't' },
-        { "no-probe",  no_argument,       NULL, 'n' },
-        { "no-dns",    no_argument,       NULL, 'r' },
-        { "max",       required_argument, NULL, 'm' },
-        { "no-avahi",  no_argument,       NULL, 'A' },
-        { "no-vendor", no_argument,       NULL, 'V' },
-        { "no-ports",  no_argument,       NULL, 'P' },
-        { "no-enrich", no_argument,       NULL, 'E' },
-        { "ascii",     no_argument,       NULL, 'a' },
-        { "version",   no_argument,       NULL, 'v' },
-        { "help",      no_argument,       NULL, 'h' },
-        { NULL, 0, NULL, 0 }
-    };
+    int first_cidr = argc;
+    int parse_rc = parse_args(argc, argv, &opts, &first_cidr);
+    if (parse_rc != 0)
+        return parse_rc > 0 ? 0 : 2;
 
-    int c;
-    while ((c = getopt_long(argc, argv, "isetnrm:AVPEavh", long_opts, NULL)) != -1) {
-        switch (c) {
-        case 'i': if (set_mode(&opt, NV_MODE_IFACES)) return 2; break;
-        case 's': if (set_mode(&opt, NV_MODE_SCAN))   return 2; break;
-        case 'e': if (set_mode(&opt, NV_MODE_ENRICH)) return 2; break;
-        case 't': if (set_mode(&opt, NV_MODE_TREE))   return 2; break;
-        case 'n': opt.no_probe = 1; break;
-        case 'r': opt.no_dns = 1; break;
-        case 'm': {
-            char *end = NULL;
-            long v = strtol(optarg, &end, 10);
-            if (!optarg[0] || *end != '\0' || v < 0) {
-                fprintf(stderr, "netvis: invalid --max value '%s'\n", optarg);
-                return 2;
-            }
-            opt.max_hosts = v;
-            break;
-        }
-        case 'A': opt.no_avahi = 1; break;
-        case 'V': opt.no_vendor = 1; break;
-        case 'P': opt.no_ports = 1; break;
-        case 'E': opt.no_avahi = opt.no_vendor = opt.no_ports = 1; break;
-        case 'a': opt.ascii = 1; break;
-        case 'v': printf("netvis %s\n", NETVIS_VERSION); return 0;
-        case 'h': usage(stdout); return 0;
-        default:  usage(stderr); return 2;
-        }
-    }
+    if (opts.mode == NV_MODE_TREE)
+        return nv_tree_stdin(&opts);
 
-    if (opt.mode == NV_MODE_TREE)
-        return nv_tree_stdin(&opt);
-
-    struct nv_subnet *subs = calloc(NV_MAX_SUBS, sizeof *subs);
-    if (!subs) {
+    struct nv_subnet *subs = calloc((size_t)NV_MAX_SUBS, sizeof *subs);
+    if (subs == nullptr) {
         perror("netvis: calloc");
         return 1;
     }
 
-    int nsubs = nv_ifaces(argc - optind, argv + optind, subs, NV_MAX_SUBS);
-    if (nsubs < 0) {
+    int sub_count = nv_ifaces(argc - first_cidr, argv + first_cidr, subs, NV_MAX_SUBS);
+    if (sub_count < 0) {
         free(subs);
-        return nsubs == -2 ? 2 : 1;
+        return sub_count == -2 ? 2 : 1;
     }
 
-    if (opt.mode == NV_MODE_IFACES) {
-        nv_print_ifaces(subs, nsubs);
+    if (opts.mode == NV_MODE_IFACES) {
+        nv_print_ifaces(subs, sub_count);
         free(subs);
         return 0;
     }
 
-    struct nv_host *hosts = calloc(NV_MAX_HOSTS, sizeof *hosts);
-    if (!hosts) {
+    struct nv_host *hosts = calloc((size_t)NV_MAX_HOSTS, sizeof *hosts);
+    if (hosts == nullptr) {
         perror("netvis: calloc");
         free(subs);
         return 1;
     }
 
-    int nhosts = nv_scan(subs, nsubs, &opt, hosts, NV_MAX_HOSTS);
-    if (opt.mode == NV_MODE_SCAN) {
-        nv_print_hosts(subs, nsubs, hosts, nhosts, 0);
+    int host_count = nv_scan(subs, sub_count, &opts, hosts, NV_MAX_HOSTS);
+    if (opts.mode == NV_MODE_SCAN) {
+        nv_print_hosts(subs, sub_count, hosts, host_count, false);
         free(hosts);
         free(subs);
         return 0;
     }
 
-    if (!(opt.no_avahi && opt.no_vendor && opt.no_ports))
-        nv_enrich(hosts, nhosts, &opt);
+    if (!(opts.no_avahi && opts.no_vendor && opts.no_ports))
+        nv_enrich(hosts, host_count, &opts);
 
-    if (opt.mode == NV_MODE_ENRICH) {
-        nv_print_hosts(subs, nsubs, hosts, nhosts, 1);
-        free(hosts);
-        free(subs);
-        return 0;
-    }
+    if (opts.mode == NV_MODE_ENRICH)
+        nv_print_hosts(subs, sub_count, hosts, host_count, true);
+    else
+        nv_tree(subs, sub_count, hosts, host_count, &opts);
 
-    nv_tree(subs, nsubs, hosts, nhosts, &opt);
     free(hosts);
     free(subs);
     return 0;

@@ -19,11 +19,18 @@ jobs:
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
-      - name: Build and package
+      - name: Build, test, and package
         run: |
-          make
+          cc_bin="cc"
+          if ! printf '#include <stdckdint.h>\nint main(void){return 0;}\n' | cc -x c -std=gnu23 -fsyntax-only - 2>/dev/null; then
+            if command -v gcc-14 >/dev/null 2>&1; then cc_bin="gcc-14"
+            elif command -v clang >/dev/null 2>&1; then cc_bin="clang"
+            fi
+          fi
+          make CC="$cc_bin"
+          make test CC="$cc_bin"
           pkg="netvis-${GITHUB_REF_NAME}-linux-x86_64"
-          make install DESTDIR="$PWD/stage" PREFIX=/usr/local
+          make install CC="$cc_bin" DESTDIR="$PWD/stage" PREFIX=/usr/local
           mkdir -p "dist/${pkg}"
           cp -a stage/usr/local/* "dist/${pkg}/"
           cp README.md LICENSE "dist/${pkg}/"
