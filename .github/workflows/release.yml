@@ -9,8 +9,15 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout tag
         env:
@@ -29,13 +36,31 @@ jobs:
           fi
           make CC="$cc_bin"
           make test CC="$cc_bin"
-          pkg="netvis-${GITHUB_REF_NAME}-linux-x86_64"
+          pkg="netvis-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
           make install CC="$cc_bin" DESTDIR="$PWD/stage" PREFIX=/usr/local
           mkdir -p "dist/${pkg}"
           cp -a stage/usr/local/* "dist/${pkg}/"
           cp README.md LICENSE "dist/${pkg}/"
           tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
           sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: |
+            netvis-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz
+            netvis-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
 
       - name: Publish GitHub Release
         env:
@@ -45,10 +70,8 @@ jobs:
             echo "Release ${GITHUB_REF_NAME} already exists; skipping."
             exit 0
           fi
-          pkg="netvis-${GITHUB_REF_NAME}-linux-x86_64"
           args=(--repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes)
           case "${GITHUB_REF_NAME}" in
             *-*) args+=(--prerelease) ;;
           esac
-          gh release create "${GITHUB_REF_NAME}" "${args[@]}" \
-            "${pkg}.tar.gz" "${pkg}.tar.gz.sha256"
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" artifacts/*

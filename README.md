@@ -94,13 +94,13 @@ network
 ## Build & install
 
 ### From GitHub Releases
-Download the latest `netvis-v*-linux-x86_64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and copy `bin/netvis` and `share/man/man1/netvis.1` to `/usr/local`:
+Download the latest `netvis-v*-linux-x86_64.tar.gz` or `netvis-v*-linux-arm64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and copy `bin/netvis` and `share/man/man1/netvis.1` to `/usr/local`:
 
 ```sh
-sha256sum -c netvis-v1.1.0-linux-x86_64.tar.gz.sha256
-tar -xzf netvis-v1.1.0-linux-x86_64.tar.gz
-sudo cp netvis-v1.1.0-linux-x86_64/bin/netvis /usr/local/bin/
-sudo cp netvis-v1.1.0-linux-x86_64/share/man/man1/netvis.1 /usr/local/share/man/man1/
+sha256sum -c netvis-v1.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf netvis-v1.2.0-linux-x86_64.tar.gz
+sudo cp netvis-v1.2.0-linux-x86_64/bin/netvis /usr/local/bin/
+sudo cp netvis-v1.2.0-linux-x86_64/share/man/man1/netvis.1 /usr/local/share/man/man1/
 ```
 
 ### From source
