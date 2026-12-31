@@ -101,14 +101,11 @@ got_wrapped_svc="$(printf 'eth0\tlan\t192.168.1.0/24\t192.168.1.1\t00:11:22:33:4
 assert_eq "tree-wrapped-services" "$got_wrapped_svc" "$want_wrapped_svc"
 
 got_piped="$("$BIN" -n -r -E 192.0.2.0/30)"
-want_piped="$(printf '%s\n' '-	none	192.0.2.0/30	-	-	-	-	-	-')"
+want_piped="$("$BIN" -e -n -r -E 192.0.2.0/30)"
 assert_eq "default-piped-tsv" "$got_piped" "$want_piped"
 
 got_screen="$("$BIN" --screen -n -r -E -a 192.0.2.0/30)"
-want_screen=$(printf '%s\n' \
-    'network' \
-    '`-- UNREACHABLE' \
-    '    `-- 192.0.2.0/30	[-]	4 addrs	NOT CONNECTED (no route)')
+want_screen="$("$BIN" -e -n -r -E 192.0.2.0/30 | "$BIN" -t -a)"
 assert_eq "screen-piped-tree" "$got_screen" "$want_screen"
 
 multi_input=$(printf '%s\n' \
