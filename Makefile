@@ -1,6 +1,6 @@
 CC ?= cc
-VERSION ?= 1.2.0
-CFLAGS ?= -O2 -Wall -Wextra -Wshadow -Wstrict-prototypes -std=gnu23 -DNETVIS_VERSION=\"$(VERSION)\"
+VERSION ?= 1.2.1
+CFLAGS ?= -O2 -Wall -Wextra -Wshadow -Wstrict-prototypes -std=gnu23 -pthread -DNETVIS_VERSION=\"$(VERSION)\"
 LIB_SRCS = src/util.c src/ifaces.c src/scan.c src/enrich.c src/tree.c
 SRCS = src/main.c $(LIB_SRCS)
 OBJS = $(patsubst src/%.c,build/%.o,$(SRCS))
@@ -63,10 +63,22 @@ compile_commands.json: Makefile
 clean:
 	rm -rf build $(TARGET) gmon.out perf.data perf.data.old compile_commands.json
 
+XDG_DATA_HOME ?= $(HOME)/.local/share
+ifeq ($(origin PREFIX),undefined)
+  ifeq ($(DESTDIR),)
+    ifneq ($(shell id -u),0)
+      BINDIR := $(HOME)/.local/bin
+      MANDIR := $(XDG_DATA_HOME)/man/man1
+    endif
+  endif
+endif
 PREFIX ?= /usr/local
+BINDIR ?= $(DESTDIR)$(PREFIX)/bin
+MANDIR ?= $(DESTDIR)$(PREFIX)/share/man/man1
+
 install: all
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/man/man1
-	install -m755 $(TARGET) $(DESTDIR)$(PREFIX)/bin
-	install -m644 man/netvis.1 $(DESTDIR)$(PREFIX)/share/man/man1
+	install -d $(BINDIR) $(MANDIR)
+	install -m755 $(TARGET) $(BINDIR)
+	install -m644 man/netvis.1 $(MANDIR)
 
 .PHONY: all test test-asan memcheck lint profile clean install

@@ -204,8 +204,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    nv_progress_start();
     int host_count = nv_scan(subs, sub_count, &opts, hosts, NV_MAX_HOSTS);
     if (opts.mode == NV_MODE_SCAN) {
+        nv_progress_stop();
         nv_print_hosts(subs, sub_count, hosts, host_count, false);
         free(hosts);
         free(subs);
@@ -215,6 +217,7 @@ int main(int argc, char **argv) {
     if (!(opts.no_avahi && opts.no_vendor && opts.no_ports))
         nv_enrich(hosts, host_count, &opts);
 
+    nv_progress_stop();
     if (opts.mode == NV_MODE_ENRICH ||
         (opts.mode == NV_MODE_FULL && !opts.screen && !isatty(STDOUT_FILENO))) {
         nv_print_hosts(subs, sub_count, hosts, host_count, true);

@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -135,4 +137,70 @@ int nv_term_width(void) {
         return cols;
 
     return is_tty ? 80 : 0;
+}
+
+static struct {
+    pthread_t thread;
+    pthread_mutex_t mtx;
+    pthread_cond_t cond;
+    bool active;
+    bool stop;
+} nv_prog = {
+    .mtx = PTHREAD_MUTEX_INITIALIZER,
+    .cond = PTHREAD_COND_INITIALIZER,
+};
+
+static void *progress_worker(void *arg) {
+    (void)arg;
+    static const char *const FRAMES[] = {
+        "...", "o..", "Oo.", "oOo", ".oO", "..o",
+    };
+    size_t frame = 0;
+
+    pthread_mutex_lock(&nv_prog.mtx);
+    while (!nv_prog.stop) {
+        fprintf(stderr, "\r%s", FRAMES[frame]);
+        fflush(stderr);
+        frame = (frame + 1U) % NV_COUNTOF(FRAMES);
+
+        struct timespec ts = {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 120'000'000L;
+        if (ts.tv_nsec >= 1'000'000'000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1'000'000'000L;
+        }
+        (void)pthread_cond_timedwait(&nv_prog.cond, &nv_prog.mtx, &ts);
+    }
+    pthread_mutex_unlock(&nv_prog.mtx);
+    return nullptr;
+}
+
+void nv_progress_start(void) {
+    if (!isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO))
+        return;
+
+    pthread_mutex_lock(&nv_prog.mtx);
+    if (!nv_prog.active) {
+        nv_prog.stop = false;
+        if (pthread_create(&nv_prog.thread, nullptr, progress_worker, nullptr) == 0)
+            nv_prog.active = true;
+    }
+    pthread_mutex_unlock(&nv_prog.mtx);
+}
+
+void nv_progress_stop(void) {
+    pthread_mutex_lock(&nv_prog.mtx);
+    if (!nv_prog.active) {
+        pthread_mutex_unlock(&nv_prog.mtx);
+        return;
+    }
+    nv_prog.stop = true;
+    pthread_cond_signal(&nv_prog.cond);
+    pthread_mutex_unlock(&nv_prog.mtx);
+
+    (void)pthread_join(nv_prog.thread, nullptr);
+    nv_prog.active = false;
+    fputs("\r   \r", stderr);
+    fflush(stderr);
 }

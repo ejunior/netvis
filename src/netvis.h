@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #ifndef NETVIS_VERSION
-#define NETVIS_VERSION "1.2.0"
+#define NETVIS_VERSION "1.2.1"
 #endif
 
 /* Compile-time array length; rejects pointers via C23 typeof + _Generic. */
@@ -104,6 +104,8 @@ void nv_trim_eol(char *buf, size_t cap);
 [[nodiscard]] bool nv_parse_int_range(const char *text, int min_val, int max_val, int *out);
 [[nodiscard]] bool nv_parse_cidr(const char *text, uint32_t *net_out, int *prefix_out);
 [[nodiscard]] int nv_term_width(void);
+void nv_progress_start(void);
+void nv_progress_stop(void);
 
 /* ifaces.c: returns subnet count, -1 on system error, -2 on invalid CIDR. */
 [[nodiscard]] int nv_ifaces(int cidr_count, char **cidrs,
