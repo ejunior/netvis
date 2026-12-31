@@ -65,6 +65,7 @@ struct nv_opts {
     bool no_vendor;  /* -V: skip IEEE OUI MAC vendor lookups */
     bool no_ports;   /* -P: skip common TCP port and banner probes */
     bool ascii;      /* -a: use ASCII characters instead of Unicode */
+    bool screen;     /* --screen: force TTY tree output even when piped */
 };
 
 /* Discovered or user-supplied IPv4 subnet entry (host byte order). */
@@ -102,6 +103,7 @@ void nv_trim_eol(char *buf, size_t cap);
 [[nodiscard]] bool nv_parse_u32_base(const char *text, int base, uint32_t *out);
 [[nodiscard]] bool nv_parse_int_range(const char *text, int min_val, int max_val, int *out);
 [[nodiscard]] bool nv_parse_cidr(const char *text, uint32_t *net_out, int *prefix_out);
+[[nodiscard]] int nv_term_width(void);
 
 /* ifaces.c: returns subnet count, -1 on system error, -2 on invalid CIDR. */
 [[nodiscard]] int nv_ifaces(int cidr_count, char **cidrs,

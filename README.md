@@ -3,7 +3,7 @@
 Discovers local LAN and VPN nodes, probes open services and banners without root, and renders them as a nested subnet tree.
 
 
-By default, running `netvis` performs full discovery, enrichment, and tree rendering. Each stage can also be accessed individually via flags as tab-separated text (`TSV`), keeping it composable with standard Unix tools.
+By default, running `netvis` performs full discovery and enrichment: when `stdout` is a terminal, it renders a tab-separated nested subnet tree wrapped to the terminal width; when `stdout` is piped or redirected, it emits the headerless 9-column `TSV` table (equivalent to `-e`). Each stage can also be accessed individually via flags (`-i`, `-s`, `-e`, `-t`), keeping it composable with standard Unix tools.
 
 ```sh
 netvis [OPTIONS] [CIDR...]
@@ -31,6 +31,7 @@ netvis [OPTIONS] [CIDR...]
 
 ### Display / info
 - `-a`, `--ascii` — Use ASCII characters instead of Unicode box drawing
+- `--screen` — Force terminal tree format even when output is piped
 - `-v`, `--version` — Print version and exit
 - `-h`, `--help` — Show help and exit
 

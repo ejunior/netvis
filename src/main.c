@@ -3,13 +3,15 @@
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static void print_usage(FILE *out) {
     fputs(
         "Usage: netvis [OPTIONS] [CIDR...]\n"
         "\n"
         "Show a tree of local LAN and VPN nodes grouped by nested subnets.\n"
-        "With no mode flag, runs full discovery, enrichment, and tree display.\n"
+        "With no mode flag, runs full discovery, enrichment, and displays a tree on\n"
+        "a terminal or 9-column TSV when piped.\n"
         "\n"
         "Modes (mutually exclusive):\n"
         "  -i, --ifaces      List interface/VPN route subnets (or classify CIDRs)\n"
@@ -33,6 +35,7 @@ static void print_usage(FILE *out) {
         "\n"
         "Display / info:\n"
         "  -a, --ascii       Use ASCII characters instead of Unicode box drawing\n"
+        "      --screen      Force terminal tree format even when output is piped\n"
         "  -v, --version     Print version and exit\n"
         "  -h, --help        Show this help and exit\n"
         "\n",
@@ -82,6 +85,7 @@ static bool parse_max_hosts(const char *arg, long *out) {
 
 /* Returns: 0 to continue execution, 1 to exit cleanly (-h/-v), -1 on error. */
 static int parse_args(int argc, char **argv, struct nv_opts *opts, int *first_cidr_idx) {
+    enum { OPT_SCREEN = 256 };
     static const struct option long_opts[] = {
         { "ifaces",    no_argument,       nullptr, 'i' },
         { "scan",      no_argument,       nullptr, 's' },
@@ -95,6 +99,7 @@ static int parse_args(int argc, char **argv, struct nv_opts *opts, int *first_ci
         { "no-ports",  no_argument,       nullptr, 'P' },
         { "no-enrich", no_argument,       nullptr, 'E' },
         { "ascii",     no_argument,       nullptr, 'a' },
+        { "screen",    no_argument,       nullptr, OPT_SCREEN },
         { "version",   no_argument,       nullptr, 'v' },
         { "help",      no_argument,       nullptr, 'h' },
         { nullptr,     0,                 nullptr,  0  },
@@ -140,6 +145,9 @@ static int parse_args(int argc, char **argv, struct nv_opts *opts, int *first_ci
             break;
         case 'a':
             opts->ascii = true;
+            break;
+        case OPT_SCREEN:
+            opts->screen = true;
             break;
         case 'v':
             printf("netvis %s\n", NETVIS_VERSION);
@@ -207,10 +215,12 @@ int main(int argc, char **argv) {
     if (!(opts.no_avahi && opts.no_vendor && opts.no_ports))
         nv_enrich(hosts, host_count, &opts);
 
-    if (opts.mode == NV_MODE_ENRICH)
+    if (opts.mode == NV_MODE_ENRICH ||
+        (opts.mode == NV_MODE_FULL && !opts.screen && !isatty(STDOUT_FILENO))) {
         nv_print_hosts(subs, sub_count, hosts, host_count, true);
-    else
+    } else {
         nv_tree(subs, sub_count, hosts, host_count, &opts);
+    }
 
     free(hosts);
     free(subs);

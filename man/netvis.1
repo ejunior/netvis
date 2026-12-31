@@ -15,7 +15,9 @@ with subnets nested by CIDR containment.
 .PP
 With no mode flag,
 .B netvis
-runs the full pipeline (interface discovery, scan, enrichment, and tree rendering). Individual stages can be accessed as tab-separated text (TSV) using
+runs the full pipeline (interface discovery, scan, and enrichment). When standard output is a terminal, it renders a tab-separated tree wrapped to the terminal width; when standard output is piped or redirected, it emits the headerless 9-column TSV table (equivalent to
+.BR \-e ).
+Individual stages can be accessed explicitly using
 .BR \-i ,
 .BR \-s ,
 .BR \-e ,
@@ -87,6 +89,9 @@ Skip all enrichment (equivalent to
 .TP
 .BR \-a ", " \-\-ascii
 Use ASCII characters instead of Unicode box drawing.
+.TP
+.B \-\-screen
+Force the terminal tree output format even when standard output is piped or redirected.
 .TP
 .BR \-v ", " \-\-version
 Print version and exit.
