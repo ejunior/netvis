@@ -298,15 +298,26 @@ static void test_tree_render(void) {
     const char *expected =
         "network\n"
         "|-- LAN\n"
-        "|   `-- 192.168.1.0/24  [eth0]  256 addrs  1 up\n"
-        "|       `-- 192.168.1.10  00:11:22:33:44:55  box  [Example Corp]  {ssh}  (this host)\n"
+        "|   `-- 192.168.1.0/24\t[eth0]\t256 addrs\t1 up\n"
+        "|       `-- 192.168.1.10\t00:11:22:33:44:55\tbox\t[Example Corp]\t{ssh}\t(this host)\n"
         "|-- VPN\n"
-        "|   `-- 10.8.0.0/16  [wg0]  65536 addrs\n"
-        "|       `-- 10.8.0.0/24  [wg0]  256 addrs  1 up\n"
-        "|           `-- 10.8.0.1  -  router.local  {dns}\n"
+        "|   `-- 10.8.0.0/16\t[wg0]\t65536 addrs\n"
+        "|       `-- 10.8.0.0/24\t[wg0]\t256 addrs\t1 up\n"
+        "|           `-- 10.8.0.1\t-\trouter.local\t{dns}\n"
         "`-- UNREACHABLE\n"
-        "    `-- 172.16.0.0/24  [-]  256 addrs  NOT CONNECTED (no route)\n";
+        "    `-- 172.16.0.0/24\t[-]\t256 addrs\tNOT CONNECTED (no route)\n";
     EXPECT_STR_EQ(out, expected);
+}
+
+static void test_term_width(void) {
+    unsetenv("COLUMNS");
+    /* In test_unit, stdout may or may not be a tty; test COLUMNS override. */
+    setenv("COLUMNS", "72", 1);
+    EXPECT_TRUE(nv_term_width() == 72 || isatty(STDOUT_FILENO));
+    setenv("COLUMNS", "invalid", 1);
+    if (!isatty(STDOUT_FILENO))
+        EXPECT_TRUE(nv_term_width() == 0);
+    unsetenv("COLUMNS");
 }
 
 int main(void) {
@@ -322,6 +333,7 @@ int main(void) {
     test_merge_services();
     test_enrich_vendor_only();
     test_tree_render();
+    test_term_width();
 
     if (tests_failed > 0) {
         fprintf(stderr, "Unit tests: %d failed / %d assertions\n", tests_failed, tests_run);

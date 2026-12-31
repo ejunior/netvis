@@ -5,8 +5,10 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 const char *nv_ipstr(uint32_t host_ip, char buf[static NV_IP_STR_MAX]) {
     struct in_addr addr = { .s_addr = htonl(host_ip) };
@@ -117,4 +119,20 @@ bool nv_parse_cidr(const char *text, uint32_t *net_out, int *prefix_out) {
     *net_out = ntohl(addr.s_addr) & nv_prefix_mask(prefix_len);
     *prefix_out = prefix_len;
     return true;
+}
+
+int nv_term_width(void) {
+    bool is_tty = isatty(STDOUT_FILENO) != 0;
+    if (is_tty) {
+        struct winsize ws = {};
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
+            return (int)ws.ws_col;
+    }
+
+    const char *cols_env = getenv("COLUMNS");
+    int cols = 0;
+    if (cols_env != nullptr && nv_parse_int_range(cols_env, 1, 10'000, &cols))
+        return cols;
+
+    return is_tty ? 80 : 0;
 }
