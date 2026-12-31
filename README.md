@@ -93,14 +93,24 @@ network
 
 ## Build & install
 
+### Quick install (`curl | sh`)
+```sh
+curl -fsSL https://raw.githubusercontent.com/ejunior/netvis/main/install.sh | sh
+```
+Installs to `~/.local/bin` and `$XDG_DATA_HOME/man/man1` without `sudo` (or `/usr/local` when run as `root` / with `sudo`). To remove:
+```sh
+curl -fsSL https://raw.githubusercontent.com/ejunior/netvis/main/remove.sh | sh
+```
+
 ### From GitHub Releases
-Download the latest `netvis-v*-linux-x86_64.tar.gz` or `netvis-v*-linux-arm64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and copy `bin/netvis` and `share/man/man1/netvis.1` to `/usr/local`:
+Download the latest `netvis-v*-linux-x86_64.tar.gz` or `netvis-v*-linux-arm64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and run `./install.sh` (or `./remove.sh` to uninstall):
 
 ```sh
-sha256sum -c netvis-v1.2.1-linux-x86_64.tar.gz.sha256
-tar -xzf netvis-v1.2.1-linux-x86_64.tar.gz
-sudo cp netvis-v1.2.1-linux-x86_64/bin/netvis /usr/local/bin/
-sudo cp netvis-v1.2.1-linux-x86_64/share/man/man1/netvis.1 /usr/local/share/man/man1/
+sha256sum -c netvis-v1.2.2-linux-x86_64.tar.gz.sha256
+tar -xzf netvis-v1.2.2-linux-x86_64.tar.gz
+cd netvis-v1.2.2-linux-x86_64
+./install.sh        # installs to ~/.local (or /usr/local with sudo)
+./remove.sh         # uninstalls
 ```
 
 ### From source
@@ -110,6 +120,7 @@ Requirements: Linux, a C23 compiler (GCC 14+ or Clang 18+ supporting `-std=gnu23
 make
 make install        # installs to ~/.local/bin and $XDG_DATA_HOME/man/man1 without sudo
 sudo make install   # installs netvis and man/netvis.1 to /usr/local (override with PREFIX=...)
+make remove         # removes from ~/.local/bin and $XDG_DATA_HOME/man/man1 (use sudo for /usr/local)
 ```
 
 Optional runtime enhancements (skipped if missing):

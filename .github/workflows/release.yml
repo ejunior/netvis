@@ -40,7 +40,7 @@ jobs:
           make install CC="$cc_bin" DESTDIR="$PWD/stage" PREFIX=/usr/local
           mkdir -p "dist/${pkg}"
           cp -a stage/usr/local/* "dist/${pkg}/"
-          cp README.md LICENSE "dist/${pkg}/"
+          cp README.md LICENSE install.sh remove.sh "dist/${pkg}/"
           tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
           sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
 

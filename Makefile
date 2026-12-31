@@ -1,5 +1,5 @@
 CC ?= cc
-VERSION ?= 1.2.1
+VERSION ?= 1.2.2
 CFLAGS ?= -O2 -Wall -Wextra -Wshadow -Wstrict-prototypes -std=gnu23 -pthread -DNETVIS_VERSION=\"$(VERSION)\"
 LIB_SRCS = src/util.c src/ifaces.c src/scan.c src/enrich.c src/tree.c
 SRCS = src/main.c $(LIB_SRCS)
@@ -81,4 +81,7 @@ install: all
 	install -m755 $(TARGET) $(BINDIR)
 	install -m644 man/netvis.1 $(MANDIR)
 
-.PHONY: all test test-asan memcheck lint profile clean install
+remove:
+	rm -f $(BINDIR)/$(TARGET) $(MANDIR)/netvis.1
+
+.PHONY: all test test-asan memcheck lint profile clean install remove
