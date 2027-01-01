@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static constexpr int MAX_HOSTS_PER_SUBNET = 1'024;
-
 struct tree_glyphs {
     const char *branch;
     const char *last;
@@ -17,9 +15,36 @@ struct tree_glyphs {
 static bool subnet_contains(const struct nv_subnet *subnets, int outer_idx, int inner_idx) {
     const struct nv_subnet *outer = &subnets[outer_idx];
     const struct nv_subnet *inner = &subnets[inner_idx];
-    if (outer->kind != inner->kind || outer->prefix_len >= inner->prefix_len)
+    if (outer->kind != inner->kind ||
+        outer->prefix_len >= inner->prefix_len ||
+        strcmp(outer->iface, inner->iface) != 0) {
         return false;
+    }
     return (inner->net & nv_prefix_mask(outer->prefix_len)) == outer->net;
+}
+
+static void find_subnet_host_range(const struct nv_host *hosts, int host_count,
+                                   int sub_idx, int *start_out, int *end_out) {
+    int lo = 0;
+    int hi = host_count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) / 2);
+        if (hosts[mid].sub_index < sub_idx)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    int start = lo;
+    hi = host_count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) / 2);
+        if (hosts[mid].sub_index <= sub_idx)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    *start_out = start;
+    *end_out = lo;
 }
 
 static int compare_hosts(const void *lhs, const void *rhs) {
@@ -197,12 +222,10 @@ static void walk_subnets(const struct nv_subnet *subnets, int sub_count,
         const struct nv_subnet *sub = &subnets[sub_idx];
         bool is_last = (k == child_count - 1);
 
-        int host_indices[MAX_HOSTS_PER_SUBNET] = {};
-        int sub_host_count = 0;
-        for (int h = 0; h < host_count && sub_host_count < MAX_HOSTS_PER_SUBNET; h++) {
-            if (hosts[h].sub_index == sub_idx)
-                host_indices[sub_host_count++] = h;
-        }
+        int host_start = 0;
+        int host_end = 0;
+        find_subnet_host_range(hosts, host_count, sub_idx, &host_start, &host_end);
+        int sub_host_count = host_end - host_start;
 
         bool has_nested_subnets = false;
         for (int j = 0; j < sub_count; j++) {
@@ -252,8 +275,8 @@ static void walk_subnets(const struct nv_subnet *subnets, int sub_count,
 
         int host_col_max[6] = {};
         if (sub_host_count > 1) {
-            for (int h = 0; h < sub_host_count; h++) {
-                const struct nv_host *host = &hosts[host_indices[h]];
+            for (int h = host_start; h < host_end; h++) {
+                const struct nv_host *host = &hosts[h];
                 char ip_tmp[NV_IP_STR_MAX] = {};
                 const char *ip_s = nv_ipstr(host->ip, ip_tmp);
                 int w0 = display_width(ip_s, strlen(ip_s));
@@ -276,9 +299,9 @@ static void walk_subnets(const struct nv_subnet *subnets, int sub_count,
             }
         }
 
-        for (int h = 0; h < sub_host_count; h++) {
-            const struct nv_host *host = &hosts[host_indices[h]];
-            bool host_is_last = (h == sub_host_count - 1) && !has_nested_subnets;
+        for (int h = host_start; h < host_end; h++) {
+            const struct nv_host *host = &hosts[h];
+            bool host_is_last = (h == host_end - 1) && !has_nested_subnets;
 
             char host_lead[544] = {};
             snprintf(host_lead, sizeof host_lead, "%s%s",
@@ -425,7 +448,8 @@ int nv_tree_stdin(const struct nv_opts *opts) {
         for (int i = 0; i < sub_count; i++) {
             if (subs[i].net == net_val &&
                 subs[i].prefix_len == prefix_len &&
-                subs[i].kind == kind) {
+                subs[i].kind == kind &&
+                strcmp(subs[i].iface, iface) == 0) {
                 sub_idx = i;
                 break;
             }

@@ -129,6 +129,47 @@ want_wrap_col3=$(printf '%s\n' \
 got_wrap_col3="$(printf 'eth0\tlan\t192.168.1.0/24\t192.168.1.1\t00:11:22:33:44:55\trouter\t-\tExample Corp\tssh(OpenSSH_9.9),http(nginx)\n' | COLUMNS=80 "$BIN" -t -a)"
 assert_eq "tree-wrap-align-col3" "$got_wrap_col3" "$want_wrap_col3"
 
+# Regression: identical CIDRs on different interfaces must remain separate.
+cross_iface_input=$(printf '%s\n' \
+    'eth0	lan	192.168.1.0/24	192.168.1.10	00:11:22:33:44:55	eth-host	-	-	-' \
+    'wlan0	lan	192.168.1.0/24	192.168.1.20	00:11:22:33:44:66	wifi-host	-	-	-')
+want_cross_iface=$(printf '%s\n' \
+    'network' \
+    '`-- LAN' \
+    '    |-- 192.168.1.0/24	[eth0]	256 addrs	1 up' \
+    '    |   `-- 192.168.1.10	00:11:22:33:44:55	eth-host' \
+    '    `-- 192.168.1.0/24	[wlan0]	256 addrs	1 up' \
+    '        `-- 192.168.1.20	00:11:22:33:44:66	wifi-host')
+got_cross_iface="$(printf '%s\n' "$cross_iface_input" | "$BIN" -t -a)"
+assert_eq "tree-cross-iface-separate" "$got_cross_iface" "$want_cross_iface"
+
+# Regression: tree must not silently truncate at 1,024 hosts per subnet.
+large_tree="$(awk 'BEGIN {
+    for (i = 0; i < 1100; i++) {
+        printf "eth0\tlan\t10.0.0.0/20\t10.0.%d.%d\t-\th%d\t-\t-\t-\n", int(i/256), i%256, i
+    }
+}' | "$BIN" -t -a)"
+case "$large_tree" in
+    *"1100 up"*"10.0.4.75"*) ;;
+    *) printf 'FAIL [tree-no-1024-truncation]: missing 1100 up or 1100th host\n' >&2; fail=$((fail + 1)) ;;
+esac
+
+# Regression: passive mode (-n) must skip hanging avahi-browse.
+stub_dir="$(mktemp -d /tmp/netvis-cli-avahi-XXXXXX)"
+cat >"$stub_dir/avahi-browse" <<'EOF'
+#!/bin/sh
+exec sleep 30
+EOF
+chmod 0755 "$stub_dir/avahi-browse"
+t_start="$(date +%s)"
+PATH="$stub_dir:$PATH" "$BIN" -e -n 192.0.2.0/30 >/dev/null
+t_end="$(date +%s)"
+rm -rf "$stub_dir"
+if [ $((t_end - t_start)) -ge 5 ]; then
+    printf 'FAIL [passive-skips-avahi]: took %ds\n' "$((t_end - t_start))" >&2
+    fail=$((fail + 1))
+fi
+
 if [ "$fail" -ne 0 ]; then
     printf 'CLI tests: %d failed\n' "$fail" >&2
     exit 1

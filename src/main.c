@@ -23,7 +23,7 @@ static void print_usage(FILE *out) {
         "  -t, --tree        Read TSV (7 or 9 columns) from stdin and render tree\n"
         "\n"
         "Scan options:\n"
-        "  -n, --no-probe    Do not send TCP probes; use ARP table only\n"
+        "  -n, --no-probe    Passive mode: no network traffic (ARP, /etc/hosts, OUI only)\n"
         "  -r, --no-dns      Skip reverse DNS lookups\n"
         "  -m, --max MAX     Skip probing subnets larger than MAX addresses (default 1024)\n"
         "\n"
@@ -49,9 +49,9 @@ static void print_usage(FILE *out) {
         "  addr        (-i) Local IPv4 on iface from getifaddrs(3) ('0.0.0.0' if none)\n"
         "  ip          (-s/-e) Local IP, TCP probes (80/443/22), and /proc/net/arp\n"
         "  mac         (-s/-e) /sys/class/net/<iface>/address (self, L2) or /proc/net/arp\n"
-        "  host        (-s/-e) Reverse DNS (getnameinfo), then mDNS via avahi-browse (-e)\n"
+        "  host        (-s/-e) /etc/hosts, bounded reverse DNS (PTR), then mDNS (-e)\n"
         "  self        (-s/-e) 'self' if ip matches local iface addr, else '-'\n"
-        "  vendor      (-e) IEEE OUI lookup (oui.txt) on mac, or '(random-mac)'\n"
+        "  vendor      (-e) Single-pass IEEE OUI lookup (oui.txt) or '(random-mac)'\n"
         "  services    (-e) avahi-browse (mDNS) + 23 TCP ports & SSH/VNC/HTTP/TLS banners\n"
         "\n"
         "Examples:\n"
@@ -214,7 +214,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!(opts.no_avahi && opts.no_vendor && opts.no_ports))
+    bool run_enrich = !opts.no_vendor || (!opts.no_probe && (!opts.no_avahi || !opts.no_ports));
+    if (run_enrich)
         nv_enrich(hosts, host_count, &opts);
 
     nv_progress_stop();

@@ -6,15 +6,19 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdckdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static constexpr int MAX_AVAHI_ENTRIES        = 1'024;
+static constexpr int AVAHI_TIMEOUT_MS         = 3'000;
+static constexpr int AVAHI_KILL_GRACE_MS      = 200;
 static constexpr int MAX_UNIQUE_IPS           = 4'096;
 static constexpr int MAX_BANNER_SOCKETS       = 256;
 static constexpr int CONNECT_BATCH_SIZE       = 400;
@@ -185,16 +189,39 @@ static void unescape_avahi(char *text) {
     *out = '\0';
 }
 
-static FILE *spawn_avahi_browse(pid_t *child_pid) {
+static void reap_child_bounded(pid_t child_pid) {
+    if (child_pid <= 0)
+        return;
+
+    pid_t rc = waitpid(child_pid, nullptr, WNOHANG);
+    if (rc == child_pid || (rc < 0 && errno == ECHILD))
+        return;
+
+    (void)kill(child_pid, SIGTERM);
+    long deadline = nv_now_ms() + AVAHI_KILL_GRACE_MS;
+    struct timespec pause_ts = { .tv_sec = 0, .tv_nsec = 10'000'000L };
+
+    while (nv_now_ms() < deadline) {
+        (void)nanosleep(&pause_ts, nullptr);
+        rc = waitpid(child_pid, nullptr, WNOHANG);
+        if (rc == child_pid || (rc < 0 && errno == ECHILD))
+            return;
+    }
+
+    (void)kill(child_pid, SIGKILL);
+    while (waitpid(child_pid, nullptr, 0) < 0 && errno == EINTR) {}
+}
+
+static int spawn_avahi_browse(pid_t *child_pid) {
     int pipe_fds[2] = { -1, -1 };
     if (pipe(pipe_fds) != 0)
-        return nullptr;
+        return -1;
 
     pid_t pid = fork();
     if (pid < 0) {
         close(pipe_fds[0]);
         close(pipe_fds[1]);
-        return nullptr;
+        return -1;
     }
 
     if (pid == 0) {
@@ -215,69 +242,139 @@ static FILE *spawn_avahi_browse(pid_t *child_pid) {
     }
 
     close(pipe_fds[1]);
-    FILE *stream = fdopen(pipe_fds[0], "r");
-    if (stream == nullptr) {
+    int flags = fcntl(pipe_fds[0], F_GETFL, 0);
+    if (flags < 0 ||
+        fcntl(pipe_fds[0], F_SETFL, (int)((unsigned)flags | (unsigned)O_NONBLOCK)) < 0) {
         close(pipe_fds[0]);
-        (void)waitpid(pid, nullptr, 0);
-        return nullptr;
+        reap_child_bounded(pid);
+        return -1;
     }
 
     *child_pid = pid;
-    return stream;
+    return pipe_fds[0];
 }
 
-static void load_avahi(struct avahi_cache *cache) {
+static void parse_avahi_line(struct avahi_cache *cache, char *line) {
+    if (line[0] != '=')
+        return;
+    nv_trim_eol(line, 2048U);
+
+    char *fields[10] = {};
+    int field_count = 0;
+    char *cursor = line;
+    while (field_count < 10) {
+        fields[field_count++] = cursor;
+        cursor = strchr(cursor, ';');
+        if (cursor == nullptr)
+            break;
+        *cursor++ = '\0';
+    }
+    if (field_count < 9 || strcmp(fields[2], "IPv4") != 0)
+        return;
+
+    int idx = 0;
+    while (idx < cache->count && strcmp(cache->entries[idx].ip, fields[7]) != 0)
+        idx++;
+    if (idx == cache->count) {
+        if (cache->count >= MAX_AVAHI_ENTRIES)
+            return;
+        cache->count++;
+        snprintf(cache->entries[idx].ip, sizeof cache->entries[idx].ip, "%.15s", fields[7]);
+    }
+
+    struct avahi_entry *entry = &cache->entries[idx];
+    unescape_avahi(fields[6]);
+    if (entry->host[0] == '\0')
+        snprintf(entry->host, sizeof entry->host, "%.127s", fields[6]);
+
+    const char *raw_svc = fields[4][0] == '_' ? fields[4] + 1 : fields[4];
+    char svc_name[64] = {};
+    snprintf(svc_name, sizeof svc_name, "%.63s", raw_svc);
+    char *dot = strchr(svc_name, '.');
+    if (dot != nullptr)
+        *dot = '\0';
+
+    append_service(entry->svc, sizeof entry->svc, svc_name, nullptr);
+}
+
+static void load_avahi(struct avahi_cache *cache, int timeout_ms) {
+    if (timeout_ms <= 0)
+        return;
+
     pid_t child_pid = -1;
-    FILE *stream = spawn_avahi_browse(&child_pid);
-    if (stream == nullptr)
+    int fd = spawn_avahi_browse(&child_pid);
+    if (fd < 0)
         return;
 
     char line[2048] = {};
-    while (fgets(line, sizeof line, stream) != nullptr) {
-        if (line[0] != '=')
-            continue;
-        nv_trim_eol(line, sizeof line);
+    size_t line_len = 0U;
+    bool discard_line = false;
+    bool eof = false;
+    long deadline = nv_now_ms() + (long)timeout_ms;
 
-        char *fields[10] = {};
-        int field_count = 0;
-        char *cursor = line;
-        while (field_count < 10) {
-            fields[field_count++] = cursor;
-            cursor = strchr(cursor, ';');
-            if (cursor == nullptr)
-                break;
-            *cursor++ = '\0';
-        }
-        if (field_count < 9 || strcmp(fields[2], "IPv4") != 0)
-            continue;
+    while (!eof) {
+        long remaining = deadline - nv_now_ms();
+        if (remaining <= 0)
+            break;
 
-        int idx = 0;
-        while (idx < cache->count && strcmp(cache->entries[idx].ip, fields[7]) != 0)
-            idx++;
-        if (idx == cache->count) {
-            if (cache->count >= MAX_AVAHI_ENTRIES)
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int prc = poll(&pfd, 1U, (int)remaining);
+        if (prc < 0) {
+            if (errno == EINTR)
                 continue;
-            cache->count++;
-            snprintf(cache->entries[idx].ip, sizeof cache->entries[idx].ip, "%.15s", fields[7]);
+            break;
         }
+        if (prc == 0)
+            break;
 
-        struct avahi_entry *entry = &cache->entries[idx];
-        unescape_avahi(fields[6]);
-        if (entry->host[0] == '\0')
-            snprintf(entry->host, sizeof entry->host, "%.127s", fields[6]);
-
-        const char *raw_svc = fields[4][0] == '_' ? fields[4] + 1 : fields[4];
-        char svc_name[64] = {};
-        snprintf(svc_name, sizeof svc_name, "%.63s", raw_svc);
-        char *dot = strchr(svc_name, '.');
-        if (dot != nullptr)
-            *dot = '\0';
-
-        append_service(entry->svc, sizeof entry->svc, svc_name, nullptr);
+        char chunk[1024] = {};
+        for (;;) {
+            ssize_t got = read(fd, chunk, sizeof chunk);
+            if (got > 0) {
+                for (ssize_t i = 0; i < got; i++) {
+                    char ch = chunk[i];
+                    if (ch == '\n') {
+                        if (!discard_line) {
+                            line[line_len] = '\0';
+                            parse_avahi_line(cache, line);
+                        }
+                        line_len = 0U;
+                        discard_line = false;
+                    } else if (!discard_line) {
+                        if (line_len < sizeof line - 1U)
+                            line[line_len++] = ch;
+                        else
+                            discard_line = true;
+                    }
+                }
+                continue;
+            }
+            if (got == 0) {
+                eof = true;
+                break;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                unsigned rev = (unsigned)pfd.revents;
+                if ((rev & (unsigned)POLLIN) == 0U &&
+                    (rev & ((unsigned)POLLHUP | (unsigned)POLLERR | (unsigned)POLLNVAL)) != 0U) {
+                    eof = true;
+                }
+                break;
+            }
+            eof = true;
+            break;
+        }
     }
 
-    fclose(stream);
-    (void)waitpid(child_pid, nullptr, 0);
+    if (eof && !discard_line && line_len > 0U) {
+        line[line_len] = '\0';
+        parse_avahi_line(cache, line);
+    }
+
+    close(fd);
+    reap_child_bounded(child_pid);
 }
 
 /* ---------- IEEE OUI MAC vendor lookup ---------- */
@@ -322,47 +419,123 @@ static bool parse_mac_oui(const char *mac, unsigned bytes[static 3]) {
     return true;
 }
 
-static void lookup_mac_vendor(const char *mac, char out[static NV_VENDOR_MAX]) {
-    snprintf(out, NV_VENDOR_MAX, "-");
+struct oui_target {
+    uint32_t oui;
+    char vendor[NV_VENDOR_MAX];
+    bool found;
+};
 
-    unsigned bytes[3] = {};
-    if (!parse_mac_oui(mac, bytes))
+static int compare_oui_target(const void *lhs, const void *rhs) {
+    const struct oui_target *a = lhs;
+    const struct oui_target *b = rhs;
+    if (a->oui != b->oui)
+        return a->oui < b->oui ? -1 : 1;
+    return 0;
+}
+
+static bool parse_oui_hex_dash(const char *line, uint32_t *oui_out) {
+    if (isxdigit((unsigned char)line[0]) == 0 ||
+        isxdigit((unsigned char)line[1]) == 0 ||
+        line[2] != '-' ||
+        isxdigit((unsigned char)line[3]) == 0 ||
+        isxdigit((unsigned char)line[4]) == 0 ||
+        line[5] != '-' ||
+        isxdigit((unsigned char)line[6]) == 0 ||
+        isxdigit((unsigned char)line[7]) == 0) {
+        return false;
+    }
+
+    char hex[7] = { line[0], line[1], line[3], line[4], line[6], line[7], '\0' };
+    return nv_parse_u32_base(hex, 16, oui_out);
+}
+
+static uint32_t oui_from_bytes(const unsigned bytes[static 3]) {
+    return (bytes[0] << 16U) | (bytes[1] << 8U) | bytes[2];
+}
+
+void nv_resolve_oui_file(const char *path, struct nv_host *hosts, int host_count) {
+    if (hosts == nullptr || host_count <= 0)
         return;
 
-    /* IEEE 802 bit 1 (0b0000'0010) marks locally-administered / random MACs. */
-    if ((bytes[0] & LOCAL_ADMIN_MAC_BIT) != 0U) {
-        snprintf(out, NV_VENDOR_MAX, "(random-mac)");
+    struct oui_target *targets = calloc((size_t)host_count, sizeof *targets);
+    if (targets == nullptr) {
+        for (int h = 0; h < host_count; h++)
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
         return;
     }
 
-    const char *path = find_oui_file();
-    if (path == nullptr)
+    int target_count = 0;
+    for (int h = 0; h < host_count; h++) {
+        snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
+        unsigned bytes[3] = {};
+        if (!parse_mac_oui(hosts[h].mac, bytes))
+            continue;
+        /* IEEE 802 bit 1 (0b0000'0010) marks locally-administered / random MACs. */
+        if ((bytes[0] & LOCAL_ADMIN_MAC_BIT) != 0U) {
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "(random-mac)");
+            continue;
+        }
+        targets[target_count++].oui = oui_from_bytes(bytes);
+    }
+
+    if (target_count == 0 || path == nullptr) {
+        free(targets);
         return;
+    }
+
+    qsort(targets, (size_t)target_count, sizeof *targets, compare_oui_target);
+    int unique_count = 1;
+    for (int i = 1; i < target_count; i++) {
+        if (targets[i].oui != targets[unique_count - 1].oui)
+            targets[unique_count++] = targets[i];
+    }
 
     FILE *file = fopen(path, "r");
-    if (file == nullptr)
-        return;
+    if (file != nullptr) {
+        int remaining = unique_count;
+        char line[512] = {};
+        while (remaining > 0 && fgets(line, sizeof line, file) != nullptr) {
+            uint32_t line_oui = 0U;
+            if (!parse_oui_hex_dash(line, &line_oui))
+                continue;
 
-    char prefix[16] = {};
-    char line[512] = {};
-    snprintf(prefix, sizeof prefix, "%02X-%02X-%02X", bytes[0], bytes[1], bytes[2]);
+            struct oui_target key = { .oui = line_oui };
+            struct oui_target *match = bsearch(&key, targets, (size_t)unique_count,
+                                               sizeof *targets, compare_oui_target);
+            if (match == nullptr || match->found)
+                continue;
 
-    while (fgets(line, sizeof line, file) != nullptr) {
-        if (strncmp(line, prefix, 8) != 0)
-            continue;
-        char *marker = strstr(line, "(hex)");
-        if (marker == nullptr)
-            continue;
+            char *marker = strstr(line, "(hex)");
+            if (marker == nullptr)
+                continue;
 
-        char *vendor = marker + 5;
-        while (*vendor == ' ' || *vendor == '\t')
-            vendor++;
-        nv_trim_eol(vendor, sizeof line - (size_t)(vendor - line));
-        snprintf(out, NV_VENDOR_MAX, "%.127s", vendor[0] != '\0' ? vendor : "-");
-        break;
+            char *vendor = marker + 5;
+            while (*vendor == ' ' || *vendor == '\t')
+                vendor++;
+            nv_trim_eol(vendor, sizeof line - (size_t)(vendor - line));
+            snprintf(match->vendor, sizeof match->vendor, "%.127s",
+                     vendor[0] != '\0' ? vendor : "-");
+            match->found = true;
+            remaining--;
+        }
+        fclose(file);
     }
 
-    fclose(file);
+    for (int h = 0; h < host_count; h++) {
+        unsigned bytes[3] = {};
+        if (!parse_mac_oui(hosts[h].mac, bytes))
+            continue;
+        if ((bytes[0] & LOCAL_ADMIN_MAC_BIT) != 0U)
+            continue;
+
+        struct oui_target key = { .oui = oui_from_bytes(bytes) };
+        const struct oui_target *match = bsearch(&key, targets, (size_t)unique_count,
+                                                 sizeof *targets, compare_oui_target);
+        if (match != nullptr && match->found)
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "%.127s", match->vendor);
+    }
+
+    free(targets);
 }
 
 /* ---------- Banner sanitization and extraction ---------- */
@@ -904,30 +1077,9 @@ static void collect_unique_hosts(struct probe_state *state,
     }
 }
 
-void nv_enrich(struct nv_host *hosts, int host_count, const struct nv_opts *opts) {
-    for (int h = 0; h < host_count; h++) {
-        if (hosts[h].vendor[0] == '\0')
-            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
-        if (hosts[h].svc[0] == '\0')
-            snprintf(hosts[h].svc, sizeof hosts[h].svc, "-");
-    }
-
-    struct avahi_cache *avahi = nullptr;
-    if (!opts->no_avahi) {
-        avahi = calloc(1, sizeof *avahi);
-        if (avahi != nullptr)
-            load_avahi(avahi);
-    }
-
-    struct probe_state *probes = nullptr;
-    if (!opts->no_ports) {
-        probes = calloc(1, sizeof *probes);
-        if (probes != nullptr) {
-            collect_unique_hosts(probes, hosts, host_count);
-            probe_all_ports(probes);
-        }
-    }
-
+static void apply_enrichment_results(const struct avahi_cache *avahi,
+                                     const struct probe_state *probes,
+                                     struct nv_host *hosts, int host_count) {
     for (int h = 0; h < host_count; h++) {
         struct nv_host *host = &hosts[h];
         char ip_buf[NV_IP_STR_MAX] = {};
@@ -951,11 +1103,56 @@ void nv_enrich(struct nv_host *hosts, int host_count, const struct nv_opts *opts
         }
 
         snprintf(host->svc, sizeof host->svc, "%s", services[0] != '\0' ? services : "-");
+    }
+}
 
-        if (!opts->no_vendor)
-            lookup_mac_vendor(host->mac, host->vendor);
-        else
-            snprintf(host->vendor, sizeof host->vendor, "-");
+void nv_enrich_avahi_timeout(struct nv_host *hosts, int host_count, int timeout_ms) {
+    if (hosts == nullptr || host_count <= 0)
+        return;
+
+    struct avahi_cache *avahi = calloc(1, sizeof *avahi);
+    if (avahi == nullptr)
+        return;
+
+    load_avahi(avahi, timeout_ms);
+    apply_enrichment_results(avahi, nullptr, hosts, host_count);
+    free(avahi);
+}
+
+void nv_enrich(struct nv_host *hosts, int host_count, const struct nv_opts *opts) {
+    for (int h = 0; h < host_count; h++) {
+        if (hosts[h].vendor[0] == '\0')
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
+        if (hosts[h].svc[0] == '\0')
+            snprintf(hosts[h].svc, sizeof hosts[h].svc, "-");
+    }
+
+    bool run_avahi = !opts->no_avahi && !opts->no_probe;
+    bool run_ports = !opts->no_ports && !opts->no_probe;
+
+    struct avahi_cache *avahi = nullptr;
+    if (run_avahi) {
+        avahi = calloc(1, sizeof *avahi);
+        if (avahi != nullptr)
+            load_avahi(avahi, AVAHI_TIMEOUT_MS);
+    }
+
+    struct probe_state *probes = nullptr;
+    if (run_ports) {
+        probes = calloc(1, sizeof *probes);
+        if (probes != nullptr) {
+            collect_unique_hosts(probes, hosts, host_count);
+            probe_all_ports(probes);
+        }
+    }
+
+    apply_enrichment_results(avahi, probes, hosts, host_count);
+
+    if (!opts->no_vendor) {
+        nv_resolve_oui_file(find_oui_file(), hosts, host_count);
+    } else {
+        for (int h = 0; h < host_count; h++)
+            snprintf(hosts[h].vendor, sizeof hosts[h].vendor, "-");
     }
 
     free(probes);

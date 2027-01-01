@@ -19,7 +19,7 @@ netvis [OPTIONS] [CIDR...]
 - `-t`, `--tree` — Read 7- or 9-column TSV from `stdin` and render the tree
 
 ### Scan options
-- `-n`, `--no-probe` — Do not send TCP probes; use the ARP cache only
+- `-n`, `--no-probe` — Passive mode: send no network traffic (skips TCP sweep, network DNS, Avahi, and port/banner probes; reads local ARP, `/etc/hosts`, and OUI database only)
 - `-r`, `--no-dns` — Skip reverse DNS lookups
 - `-m`, `--max MAX` — Skip probing subnets larger than `MAX` addresses (default `1024`)
 
@@ -45,12 +45,12 @@ Each TSV column emitted by `-i` (4 columns), `-s` (7 columns), and `-e` (9 colum
 | `kind` | `-i`, `-s`, `-e` | `LAN` / `VPN` / `UNREACHABLE` group | Derived from `getifaddrs(3)` (`IFF_POINTOPOINT`) and VPN interface name prefixes (`vpn`), other active interfaces (`lan`), or unmatched CLI `CIDR` args (`none`) |
 | `cidr` | `-i`, `-s`, `-e` | `network/prefix` (subnet line) | IPv4 address + netmask from `getifaddrs(3)`, non-default (`prefix > 0`) VPN routes from `/proc/net/route`, or normalized CLI `CIDR` arguments |
 | `addr` | `-i` | *(not shown)* | Local IPv4 address on `iface` from `getifaddrs(3)`, or `0.0.0.0` if `kind` is `none` or no IPv4 address is assigned |
-| `ip` | `-s`, `-e` | `ip` (host line) | Local interface IP (`addr`) if inside `cidr`; non-blocking TCP connect probes on ports 80, 443, and 22 (accept or `ECONNREFUSED`; skipped with `-n` or above `-m MAX`); and complete entries (`flags & 0x2`) in `/proc/net/arp` matching `iface` and `cidr` |
+| `ip` | `-s`, `-e` | `ip` (host line) | Local interface IP (`addr`) if inside `cidr`; non-blocking TCP connect probes on ports 80, 443, and 22 (accept or `ECONNREFUSED`; probes both addresses on RFC 3021 `/31` links; skipped with `-n` or above `-m MAX`); and complete entries (`flags & 0x2`) in `/proc/net/arp` matching `iface` and `cidr` |
 | `mac` | `-s`, `-e` | `mac` (host line) | For `self`, `/sys/class/net/<iface>/address` when `/sys/class/net/<iface>/type` is `1` (`ARPHRD_ETHER`; skips L3 interfaces and all-zero MACs). For remote hosts, complete entries in `/proc/net/arp` |
-| `host` | `-s`, `-e` | `host` (host line) | Reverse DNS via `getnameinfo(3)` with `NI_NAMEREQD` (skipped with `-r`); if unresolved during enrichment (`-e` / default), falls back to the mDNS hostname from `avahi-browse -arpt` (IPv4 records; skipped with `-A` or `-E`) |
+| `host` | `-s`, `-e` | `host` (host line) | `/etc/hosts`, then bounded parallel UDP reverse DNS (`PTR`) queries against `/etc/resolv.conf` (skipped with `-r`; network queries skipped with `-n`); if unresolved during enrichment (`-e` / default, non-passive), falls back to mDNS from `avahi-browse -arpt` with a bounded timeout (skipped with `-A` or `-E`) |
 | `self` | `-s`, `-e` | `(this host)` | `self` when `ip` matches the local IPv4 address on `iface` from `getifaddrs(3)`, otherwise `-` |
-| `vendor` | `-e` | `[vendor]` | First 3 octets (OUI) of `mac`: `(random-mac)` if bit 1 (`0x02`) of the first octet is set (locally-administered MAC), otherwise first readable OUI database among `/usr/share/ieee-data/oui.txt`, `/var/lib/ieee-data/oui.txt`, and `/usr/share/hwdata/oui.txt` (skipped with `-V` or `-E`) |
-| `services` | `-e` | `{services}` | Merged and deduplicated by name from `avahi-browse -arpt` mDNS service types (IPv4; skipped with `-A`/`-E`) and non-blocking TCP probes on 23 common ports (skipped with `-P`/`-E`) |
+| `vendor` | `-e` | `[vendor]` | First 3 octets (OUI) of `mac`: `(random-mac)` if bit 1 (`0x02`) of the first octet is set (locally-administered MAC), otherwise single-pass lookup in the first readable OUI database among `/usr/share/ieee-data/oui.txt`, `/var/lib/ieee-data/oui.txt`, and `/usr/share/hwdata/oui.txt` (skipped with `-V` or `-E`) |
+| `services` | `-e` | `{services}` | Merged and deduplicated by name from `avahi-browse -arpt` mDNS service types with a bounded timeout (IPv4; skipped with `-n`/`-A`/`-E`) and non-blocking TCP probes on 23 common ports (skipped with `-n`/`-P`/`-E`) |
 
 Notes:
 - **VPN interface name prefixes:** `tun`, `tap`, `wg`, `tailscale`, `ppp`, `zt`, `ipsec`, `vti`, `nordlynx`, `proton`, `mullvad`, `utun` (in addition to any interface with `IFF_POINTOPOINT`).

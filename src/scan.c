@@ -1,8 +1,8 @@
 #include "netvis.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
@@ -17,6 +17,14 @@ static constexpr int SUBNET_HOST_CAP      = 4'096;
 static constexpr uint32_t ARP_COMPLETE    = 0x2U;
 static constexpr int ARPHRD_ETHER_TYPE    = 1;
 static constexpr unsigned long NOFILE_CAP = 4'096;
+
+static constexpr uint16_t DNS_PORT        = 53U;
+static constexpr int DNS_MAX_SERVERS      = 3;
+static constexpr int DNS_BATCH_SIZE       = 64;
+static constexpr int DNS_BATCH_TIMEOUT_MS = 1'000;
+static constexpr int DNS_TOTAL_TIMEOUT_MS = 4'000;
+static constexpr size_t DNS_MAX_PKT       = 512U;
+static constexpr int DNS_MAX_JUMPS        = 16;
 
 struct discovered_host {
     uint32_t ip;
@@ -122,15 +130,30 @@ static void flush_probe_batch(struct pollfd *fds, const uint32_t *ips,
     *count = 0;
 }
 
-static void probe_subnet_tcp(uint32_t net, uint32_t mask, uint32_t self_ip,
+void nv_subnet_host_range(uint32_t net, int prefix_len,
+                          uint32_t *first_out, uint32_t *last_out) {
+    uint32_t mask = nv_prefix_mask(prefix_len);
+    uint32_t base = net & mask;
+    uint32_t bcast = base | ~mask;
+    if (prefix_len >= 31) {
+        *first_out = base;
+        *last_out = bcast;
+    } else {
+        *first_out = base + 1U;
+        *last_out = bcast - 1U;
+    }
+}
+
+static void probe_subnet_tcp(uint32_t net, int prefix_len, uint32_t self_ip,
                              struct host_set *set) {
     static constexpr uint16_t LIVENESS_PORTS[] = { 80, 443, 22 };
     struct pollfd fds[PROBE_BATCH_SIZE] = {};
     uint32_t ips[PROBE_BATCH_SIZE] = {};
     int batch_count = 0;
 
-    uint32_t first = (mask == 0xffff'ffffU) ? net : net + 1U;
-    uint32_t last  = (mask == 0xffff'ffffU) ? net : (net | ~mask) - 1U;
+    uint32_t first = 0U;
+    uint32_t last = 0U;
+    nv_subnet_host_range(net, prefix_len, &first, &last);
 
     for (uint32_t ip = first; ip <= last; ip++) {
         if (ip != self_ip) {
@@ -205,16 +228,538 @@ static void read_arp_entries(const char *iface, uint32_t net, uint32_t mask,
     fclose(file);
 }
 
-static void resolve_reverse_dns(uint32_t ip, char out[static NV_NAME_MAX]) {
-    struct sockaddr_in addr = {
+static bool is_valid_hostname(const char *text) {
+    if (text == nullptr || text[0] == '\0')
+        return false;
+    for (const char *p = text; *p != '\0'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x21U || ch > 0x7eU)
+            return false;
+    }
+    return true;
+}
+
+static uint16_t dns_read_u16(const uint8_t *buf) {
+    return (uint16_t)(((unsigned)buf[0] << 8U) | (unsigned)buf[1]);
+}
+
+static void dns_write_u16(uint8_t *buf, uint16_t val) {
+    buf[0] = (uint8_t)(((unsigned)val >> 8U) & 0xffU);
+    buf[1] = (uint8_t)((unsigned)val & 0xffU);
+}
+
+static bool dns_skip_name(const uint8_t *pkt, size_t len, size_t pos, size_t *next_out) {
+    while (pos < len) {
+        uint8_t label = pkt[pos];
+        if (label == 0U) {
+            *next_out = pos + 1U;
+            return true;
+        }
+        if ((label & 0xc0U) == 0xc0U) {
+            if (pos + 2U > len)
+                return false;
+            *next_out = pos + 2U;
+            return true;
+        }
+        if ((label & 0xc0U) != 0U)
+            return false;
+        size_t step = (size_t)label + 1U;
+        if (step > len - pos)
+            return false;
+        pos += step;
+    }
+    return false;
+}
+
+static bool dns_decode_name(const uint8_t *pkt, size_t len, size_t pos,
+                            char *out, size_t cap) {
+    if (cap == 0U)
+        return false;
+    out[0] = '\0';
+
+    size_t out_len = 0U;
+    int jumps = 0;
+
+    while (pos < len) {
+        uint8_t label = pkt[pos];
+        if (label == 0U) {
+            if (out_len > 0U && out[out_len - 1U] == '.')
+                out_len--;
+            out[out_len] = '\0';
+            return is_valid_hostname(out);
+        }
+        if ((label & 0xc0U) == 0xc0U) {
+            if (pos + 2U > len || jumps >= DNS_MAX_JUMPS)
+                return false;
+            size_t target = (((size_t)label & 0x3fU) << 8U) | (size_t)pkt[pos + 1U];
+            if (target >= len)
+                return false;
+            pos = target;
+            jumps++;
+            continue;
+        }
+        if ((label & 0xc0U) != 0U)
+            return false;
+        if (pos + 1U + (size_t)label > len)
+            return false;
+
+        if (out_len > 0U) {
+            if (out_len >= cap - 1U)
+                return false;
+            out[out_len++] = '.';
+        }
+        for (size_t i = 0; i < (size_t)label; i++) {
+            unsigned char ch = pkt[pos + 1U + i];
+            if (ch < 0x21U || ch > 0x7eU)
+                return false;
+            if (out_len >= cap - 1U)
+                return false;
+            out[out_len++] = (char)ch;
+        }
+        pos += 1U + (size_t)label;
+    }
+
+    return false;
+}
+
+size_t nv_dns_build_ptr_query(uint32_t host_ip, uint16_t txid, uint8_t *out, size_t cap) {
+    if (out == nullptr || cap < 64U)
+        return 0U;
+
+    char qname[64] = {};
+    int qlen = snprintf(qname, sizeof qname, "%u.%u.%u.%u.in-addr.arpa",
+                        host_ip & 0xffU,
+                        (host_ip >> 8U) & 0xffU,
+                        (host_ip >> 16U) & 0xffU,
+                        (host_ip >> 24U) & 0xffU);
+    if (qlen <= 0)
+        return 0U;
+
+    memset(out, 0, 12U);
+    dns_write_u16(out, txid);
+    dns_write_u16(out + 2U, 0x0100U); /* standard query, RD=1 */
+    dns_write_u16(out + 4U, 1U);      /* QDCOUNT=1 */
+
+    size_t pos = 12U;
+    const char *cur = qname;
+    while (*cur != '\0') {
+        const char *dot = strchr(cur, '.');
+        size_t label_len = dot != nullptr ? (size_t)(dot - cur) : strlen(cur);
+        if (label_len == 0U || label_len > 63U || pos + 1U + label_len + 5U > cap)
+            return 0U;
+        out[pos++] = (uint8_t)label_len;
+        memcpy(out + pos, cur, label_len);
+        pos += label_len;
+        if (dot == nullptr)
+            break;
+        cur = dot + 1;
+    }
+    out[pos++] = 0U;
+    dns_write_u16(out + pos, 12U); /* QTYPE=PTR */
+    pos += 2U;
+    dns_write_u16(out + pos, 1U);  /* QCLASS=IN */
+    pos += 2U;
+    return pos;
+}
+
+enum nv_dns_status nv_dns_parse_ptr_response(const uint8_t *pkt, size_t len,
+                                             uint16_t expected_txid,
+                                             char *out, size_t cap) {
+    if (cap == 0U)
+        return NV_DNS_ERROR;
+    out[0] = '\0';
+    if (pkt == nullptr || len < 12U)
+        return NV_DNS_ERROR;
+
+    uint16_t txid = dns_read_u16(pkt);
+    uint16_t flags = dns_read_u16(pkt + 2U);
+    if (txid != expected_txid || (flags & 0x8000U) == 0U)
+        return NV_DNS_ERROR;
+
+    uint16_t rcode = (uint16_t)(flags & 0x000fU);
+    if (rcode == 3U)
+        return NV_DNS_NXDOMAIN;
+    if (rcode != 0U)
+        return NV_DNS_ERROR;
+
+    uint16_t qdcount = dns_read_u16(pkt + 4U);
+    uint16_t ancount = dns_read_u16(pkt + 6U);
+    size_t pos = 12U;
+
+    for (uint16_t q = 0; q < qdcount; q++) {
+        if (!dns_skip_name(pkt, len, pos, &pos) || pos + 4U > len)
+            return NV_DNS_ERROR;
+        pos += 4U;
+    }
+
+    for (uint16_t a = 0; a < ancount; a++) {
+        if (!dns_skip_name(pkt, len, pos, &pos) || pos + 10U > len)
+            return NV_DNS_ERROR;
+
+        uint16_t rr_type = dns_read_u16(pkt + pos);
+        uint16_t rr_class = dns_read_u16(pkt + pos + 2U);
+        uint16_t rdlen = dns_read_u16(pkt + pos + 8U);
+        pos += 10U;
+
+        if ((size_t)rdlen > len - pos)
+            return NV_DNS_ERROR;
+
+        if (rr_type == 12U && rr_class == 1U) {
+            if (dns_decode_name(pkt, len, pos, out, cap))
+                return NV_DNS_OK;
+            out[0] = '\0';
+        }
+        pos += (size_t)rdlen;
+    }
+
+    return NV_DNS_NXDOMAIN;
+}
+
+void nv_load_etc_hosts(const char *path, struct nv_host *hosts, int host_count) {
+    if (path == nullptr || hosts == nullptr || host_count <= 0)
+        return;
+
+    FILE *file = fopen(path, "r");
+    if (file == nullptr)
+        return;
+
+    char line[1024] = {};
+    while (fgets(line, sizeof line, file) != nullptr) {
+        char *comment = strchr(line, '#');
+        if (comment != nullptr)
+            *comment = '\0';
+        nv_trim_eol(line, sizeof line);
+
+        char *p = line;
+        while (*p != '\0' && isspace((unsigned char)*p) != 0)
+            p++;
+        if (*p == '\0')
+            continue;
+
+        char *ip_tok = p;
+        while (*p != '\0' && isspace((unsigned char)*p) == 0)
+            p++;
+        if (*p == '\0')
+            continue;
+        *p++ = '\0';
+
+        while (*p != '\0' && isspace((unsigned char)*p) != 0)
+            p++;
+        if (*p == '\0')
+            continue;
+
+        char *name_tok = p;
+        while (*p != '\0' && isspace((unsigned char)*p) == 0)
+            p++;
+        *p = '\0';
+
+        if (!is_valid_hostname(name_tok))
+            continue;
+
+        struct in_addr addr = {};
+        if (inet_pton(AF_INET, ip_tok, &addr) != 1)
+            continue;
+        uint32_t ip = ntohl(addr.s_addr);
+
+        for (int i = 0; i < host_count; i++) {
+            if (hosts[i].ip == ip && strcmp(hosts[i].name, "-") == 0)
+                snprintf(hosts[i].name, sizeof hosts[i].name, "%.255s", name_tok);
+        }
+    }
+
+    fclose(file);
+}
+
+struct dns_target {
+    uint32_t ip;
+    char name[NV_NAME_MAX];
+    bool done;
+};
+
+static int dns_collect_targets(const struct nv_host *hosts, int host_count,
+                               struct dns_target *targets) {
+    int count = 0;
+    for (int h = 0; h < host_count; h++) {
+        if (strcmp(hosts[h].name, "-") != 0)
+            continue;
+        bool seen = false;
+        for (int i = 0; i < count; i++) {
+            if (targets[i].ip == hosts[h].ip) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+            continue;
+        targets[count].ip = hosts[h].ip;
+        targets[count].name[0] = '\0';
+        targets[count].done = false;
+        count++;
+    }
+    return count;
+}
+
+static void dns_apply_targets(struct nv_host *hosts, int host_count,
+                              const struct dns_target *targets, int target_count) {
+    for (int h = 0; h < host_count; h++) {
+        if (strcmp(hosts[h].name, "-") != 0)
+            continue;
+        for (int i = 0; i < target_count; i++) {
+            if (targets[i].ip == hosts[h].ip && targets[i].name[0] != '\0') {
+                snprintf(hosts[h].name, sizeof hosts[h].name, "%.255s", targets[i].name);
+                break;
+            }
+        }
+    }
+}
+
+static int dns_open_server_socket(const char *server_ip, uint16_t port) {
+    struct sockaddr_storage ss = {};
+    socklen_t ss_len = 0;
+    int family = 0;
+
+    struct sockaddr_in addr4 = {
         .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(ip),
+        .sin_port = htons(port),
     };
-    char resolved[NI_MAXHOST] = {};
-    int rc = getnameinfo((const struct sockaddr *)&addr, sizeof addr,
-                         resolved, sizeof resolved, nullptr, 0, NI_NAMEREQD);
-    if (rc == 0)
-        snprintf(out, NV_NAME_MAX, "%.255s", resolved);
+    struct sockaddr_in6 addr6 = {
+        .sin6_family = AF_INET6,
+        .sin6_port = htons(port),
+    };
+
+    if (inet_pton(AF_INET, server_ip, &addr4.sin_addr) == 1) {
+        family = AF_INET;
+        memcpy(&ss, &addr4, sizeof addr4);
+        ss_len = sizeof addr4;
+    } else if (inet_pton(AF_INET6, server_ip, &addr6.sin6_addr) == 1) {
+        family = AF_INET6;
+        memcpy(&ss, &addr6, sizeof addr6);
+        ss_len = sizeof addr6;
+    } else {
+        return -1;
+    }
+
+    int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+
+    if (connect(fd, (const struct sockaddr *)&ss, ss_len) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void dns_query_targets_on_server(const char *server_ip, uint16_t port,
+                                        struct dns_target *targets, int target_count,
+                                        long total_deadline, int batch_timeout_ms) {
+    if (target_count == 0 || nv_now_ms() >= total_deadline)
+        return;
+
+    int fd = dns_open_server_socket(server_ip, port);
+    if (fd < 0)
+        return;
+
+    uint16_t txid_seq = (uint16_t)((unsigned)getpid() ^ 0x5a3cU);
+    int idx = 0;
+    bool server_failed = false;
+
+    while (idx < target_count && !server_failed) {
+        long now = nv_now_ms();
+        if (now >= total_deadline)
+            break;
+
+        int slot_target[DNS_BATCH_SIZE] = {};
+        uint16_t slot_txid[DNS_BATCH_SIZE] = {};
+        bool slot_pending[DNS_BATCH_SIZE] = {};
+        int batch_len = 0;
+        int pending = 0;
+
+        while (idx < target_count && batch_len < DNS_BATCH_SIZE) {
+            if (targets[idx].done) {
+                idx++;
+                continue;
+            }
+            uint8_t query[DNS_MAX_PKT] = {};
+            uint16_t txid = txid_seq++;
+            size_t qlen = nv_dns_build_ptr_query(targets[idx].ip, txid, query, sizeof query);
+            if (qlen == 0U) {
+                targets[idx].done = true;
+                idx++;
+                continue;
+            }
+
+            ssize_t sent = send(fd, query, qlen, MSG_DONTWAIT);
+            if (sent < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    server_failed = true;
+                    break;
+                }
+                break;
+            }
+
+            slot_target[batch_len] = idx;
+            slot_txid[batch_len] = txid;
+            slot_pending[batch_len] = true;
+            batch_len++;
+            pending++;
+            idx++;
+        }
+
+        if (pending == 0 || server_failed)
+            break;
+
+        long batch_deadline = nv_now_ms() + (long)batch_timeout_ms;
+        long deadline = batch_deadline < total_deadline ? batch_deadline : total_deadline;
+
+        while (pending > 0 && !server_failed) {
+            long remaining = deadline - nv_now_ms();
+            if (remaining <= 0)
+                break;
+
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            int prc = poll(&pfd, 1U, (int)remaining);
+            if (prc < 0) {
+                if (errno == EINTR)
+                    continue;
+                server_failed = true;
+                break;
+            }
+            if (prc == 0)
+                break;
+
+            if ((((unsigned)pfd.revents) & ((unsigned)POLLERR | (unsigned)POLLHUP)) != 0U) {
+                server_failed = true;
+                break;
+            }
+
+            while (pending > 0) {
+                uint8_t resp[DNS_MAX_PKT] = {};
+                ssize_t got = recv(fd, resp, sizeof resp, MSG_DONTWAIT);
+                if (got < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        break;
+                    server_failed = true;
+                    break;
+                }
+                if (got < 12)
+                    continue;
+
+                uint16_t resp_txid = dns_read_u16(resp);
+                for (int s = 0; s < batch_len; s++) {
+                    if (!slot_pending[s] || slot_txid[s] != resp_txid)
+                        continue;
+
+                    char name[NV_NAME_MAX] = {};
+                    enum nv_dns_status st = nv_dns_parse_ptr_response(
+                        resp, (size_t)got, resp_txid, name, sizeof name);
+                    if (st == NV_DNS_OK) {
+                        snprintf(targets[slot_target[s]].name,
+                                 sizeof targets[slot_target[s]].name, "%.255s", name);
+                        targets[slot_target[s]].done = true;
+                        slot_pending[s] = false;
+                        pending--;
+                    } else if (st == NV_DNS_NXDOMAIN) {
+                        targets[slot_target[s]].done = true;
+                        slot_pending[s] = false;
+                        pending--;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    close(fd);
+}
+
+void nv_dns_resolve_server(const char *server_ip, uint16_t port,
+                           struct nv_host *hosts, int host_count, int timeout_ms) {
+    if (server_ip == nullptr || hosts == nullptr || host_count <= 0 || timeout_ms <= 0)
+        return;
+
+    struct dns_target *targets = calloc((size_t)host_count, sizeof *targets);
+    if (targets == nullptr)
+        return;
+
+    int target_count = dns_collect_targets(hosts, host_count, targets);
+    if (target_count > 0) {
+        long deadline = nv_now_ms() + (long)timeout_ms;
+        dns_query_targets_on_server(server_ip, port, targets, target_count,
+                                    deadline, timeout_ms);
+        dns_apply_targets(hosts, host_count, targets, target_count);
+    }
+
+    free(targets);
+}
+
+static int read_resolv_servers(char servers[static DNS_MAX_SERVERS][64]) {
+    FILE *file = fopen("/etc/resolv.conf", "r");
+    if (file == nullptr)
+        return 0;
+
+    int count = 0;
+    char line[512] = {};
+    while (fgets(line, sizeof line, file) != nullptr && count < DNS_MAX_SERVERS) {
+        char *comment = strpbrk(line, "#;");
+        if (comment != nullptr)
+            *comment = '\0';
+        nv_trim_eol(line, sizeof line);
+
+        char *p = line;
+        while (*p != '\0' && isspace((unsigned char)*p) != 0)
+            p++;
+        if (strncmp(p, "nameserver", 10) != 0 || isspace((unsigned char)p[10]) == 0)
+            continue;
+
+        p += 10;
+        while (*p != '\0' && isspace((unsigned char)*p) != 0)
+            p++;
+        if (*p == '\0')
+            continue;
+
+        char *end = p;
+        while (*end != '\0' && isspace((unsigned char)*end) == 0)
+            end++;
+        *end = '\0';
+
+        snprintf(servers[count], 64U, "%.63s", p);
+        count++;
+    }
+
+    fclose(file);
+    return count;
+}
+
+static void resolve_hosts_dns(struct nv_host *hosts, int host_count, bool allow_network) {
+    nv_load_etc_hosts("/etc/hosts", hosts, host_count);
+    if (!allow_network || host_count <= 0)
+        return;
+
+    char servers[DNS_MAX_SERVERS][64] = {};
+    int server_count = read_resolv_servers(servers);
+    if (server_count == 0)
+        return;
+
+    struct dns_target *targets = calloc((size_t)host_count, sizeof *targets);
+    if (targets == nullptr)
+        return;
+
+    int target_count = dns_collect_targets(hosts, host_count, targets);
+    if (target_count > 0) {
+        long total_deadline = nv_now_ms() + DNS_TOTAL_TIMEOUT_MS;
+        for (int s = 0; s < server_count; s++) {
+            if (nv_now_ms() >= total_deadline)
+                break;
+            dns_query_targets_on_server(servers[s], DNS_PORT, targets, target_count,
+                                        total_deadline, DNS_BATCH_TIMEOUT_MS);
+        }
+        dns_apply_targets(hosts, host_count, targets, target_count);
+    }
+
+    free(targets);
 }
 
 int nv_scan(const struct nv_subnet *subs, int sub_count, const struct nv_opts *opts,
@@ -249,7 +794,7 @@ int nv_scan(const struct nv_subnet *subs, int sub_count, const struct nv_opts *o
                 fprintf(stderr, "netvis: %s/%d too large, skipping sweep\n",
                         nv_ipstr(sub->net, net_buf), sub->prefix_len);
             } else {
-                probe_subnet_tcp(sub->net, mask, sub->self_ip, set);
+                probe_subnet_tcp(sub->net, sub->prefix_len, sub->self_ip, set);
             }
         }
 
@@ -264,13 +809,14 @@ int nv_scan(const struct nv_subnet *subs, int sub_count, const struct nv_opts *o
             snprintf(host->name, sizeof host->name, "-");
             snprintf(host->vendor, sizeof host->vendor, "-");
             snprintf(host->svc, sizeof host->svc, "-");
-
-            if (!opts->no_dns)
-                resolve_reverse_dns(host->ip, host->name);
         }
     }
 
     free(set);
+
+    if (!opts->no_dns && host_count > 0)
+        resolve_hosts_dns(out, host_count, !opts->no_probe);
+
     return host_count;
 }
 

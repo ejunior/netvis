@@ -58,7 +58,7 @@ enum nv_net_kind : uint8_t {
 /* Parsed command-line options shared across pipeline stages. */
 struct nv_opts {
     enum nv_mode mode;
-    bool no_probe;   /* -n: skip TCP liveness sweep, read ARP cache only */
+    bool no_probe;   /* -n: passive mode (no network traffic; ARP, /etc/hosts, OUI only) */
     bool no_dns;     /* -r: skip reverse DNS lookups */
     long max_hosts;  /* -m: skip probing subnets larger than this value */
     bool no_avahi;   /* -A: skip Avahi/mDNS lookups */
@@ -112,7 +112,24 @@ void nv_progress_stop(void);
                             struct nv_subnet *out, int max_subs);
 void nv_print_ifaces(const struct nv_subnet *subs, int sub_count);
 
+/* Result status for reverse DNS PTR response parsing. */
+enum nv_dns_status : int {
+    NV_DNS_OK = 0,
+    NV_DNS_NXDOMAIN,
+    NV_DNS_ERROR,
+};
+
 /* scan.c: discover hosts on each subnet and emit TSV records. */
+void nv_subnet_host_range(uint32_t net, int prefix_len,
+                          uint32_t *first_out, uint32_t *last_out);
+[[nodiscard]] size_t nv_dns_build_ptr_query(uint32_t host_ip, uint16_t txid,
+                                            uint8_t *out, size_t cap);
+[[nodiscard]] enum nv_dns_status nv_dns_parse_ptr_response(
+    const uint8_t *pkt, size_t len, uint16_t expected_txid,
+    char *out, size_t cap);
+void nv_load_etc_hosts(const char *path, struct nv_host *hosts, int host_count);
+void nv_dns_resolve_server(const char *server_ip, uint16_t port,
+                           struct nv_host *hosts, int host_count, int timeout_ms);
 [[nodiscard]] int nv_scan(const struct nv_subnet *subs, int sub_count,
                           const struct nv_opts *opts,
                           struct nv_host *out, int max_hosts);
@@ -120,6 +137,8 @@ void nv_print_hosts(const struct nv_subnet *subs, int sub_count,
                     const struct nv_host *hosts, int host_count, bool enriched);
 
 /* enrich.c: populate vendor, mDNS names/services, and TCP port banners. */
+void nv_resolve_oui_file(const char *path, struct nv_host *hosts, int host_count);
+void nv_enrich_avahi_timeout(struct nv_host *hosts, int host_count, int timeout_ms);
 void nv_enrich(struct nv_host *hosts, int host_count, const struct nv_opts *opts);
 void nv_sanitize_banner(const char *in, size_t in_len, char *out, size_t cap);
 [[nodiscard]] bool nv_extract_http_banner(const char *buf, size_t len,

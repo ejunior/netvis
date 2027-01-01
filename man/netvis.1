@@ -56,7 +56,13 @@ Read 7- or 9-column TSV from standard input and render the subnet tree.
 .SS Scan options
 .TP
 .BR \-n ", " \-\-no\-probe
-Do not send TCP probes; read existing ARP cache entries only.
+Passive mode: send no network traffic. Skips the TCP liveness sweep, network reverse DNS queries, Avahi/mDNS queries, and TCP port/banner probes. Reads only local sources (ARP cache, local interface MACs,
+.IR /etc/hosts
+unless
+.B \-r
+is set, and the IEEE OUI database unless
+.BR \-V / \-E
+is set).
 .TP
 .BR \-r ", " \-\-no\-dns
 Skip reverse DNS lookups.
@@ -66,7 +72,11 @@ Skip probing subnets larger than
 .I MAX
 addresses (default 1024).
 .PP
-When probing is enabled, each host is tested with non-blocking TCP connects to ports 22, 80, and 443. Hosts that accept or refuse a connection are considered up, and local Ethernet/Wi-Fi MAC addresses are read from
+When probing is enabled, each usable host address is tested with non-blocking TCP connects to ports 22, 80, and 443 (both addresses are probed for RFC 3021
+.B /31
+point-to-point subnets, and the single address for
+.B /32
+). Hosts that accept or refuse a connection are considered up, and local Ethernet/Wi-Fi MAC addresses are read from
 .IR /sys/class/net/<iface>/address .
 .SS Enrichment options
 .TP
@@ -226,17 +236,19 @@ Emitted as
 when unavailable (for example on L3 VPN tunnels).
 .TP
 .BR host " (" \-s ", " \-e )
-Hostname resolved via reverse DNS using
-.BR getnameinfo (3)
-with
-.B NI_NAMEREQD
+Hostname resolved from
+.I /etc/hosts
+followed by bounded parallel UDP reverse DNS (PTR) queries to nameservers in
+.I /etc/resolv.conf
 (skipped with
-.BR \-r ).
+.BR \-r ;
+network queries also skipped in passive mode
+.BR \-n ).
 During enrichment
 .RB ( \-e
-or default mode), if reverse DNS did not resolve a name, falls back to the mDNS hostname from
+or default mode), if still unresolved and not in passive mode, falls back to the mDNS hostname from
 .B avahi-browse \-arpt
-(IPv4 records; skipped with
+with a bounded timeout (IPv4 records; skipped with
 .B \-A
 or
 .BR \-E ).
@@ -262,7 +274,7 @@ If bit 1
 .RB ( 0x02 )
 of the first octet is set (IEEE 802 locally-administered bit), reported as
 .BR (random-mac) .
-Otherwise looked up in the first readable OUI database among
+Otherwise looked up in a single pass over the first readable OUI database among
 .IR /usr/share/ieee-data/oui.txt ,
 .IR /var/lib/ieee-data/oui.txt ,
 and
@@ -275,9 +287,10 @@ or
 .BR \-E .
 .TP
 .BR services " (" \-e )
-Comma-separated list of discovered services, merged and deduplicated by service name from two sources: mDNS service types announced by
+Comma-separated list of discovered services, merged and deduplicated by service name from two sources (both skipped in passive mode
+.BR \-n ): mDNS service types announced by
 .B avahi-browse \-arpt
-(IPv4 records; skipped with
+with a bounded timeout (IPv4 records; skipped with
 .B \-A
 or
 .BR \-E ),
