@@ -106,9 +106,9 @@ curl -fsSL https://raw.githubusercontent.com/ejunior/netvis/main/remove.sh | sh
 Download the latest `netvis-v*-linux-x86_64.tar.gz` or `netvis-v*-linux-arm64.tar.gz` (and optional `.sha256` checksum) from [Releases](https://github.com/ejunior/netvis/releases), verify, extract, and run `./install.sh` (or `./remove.sh` to uninstall):
 
 ```sh
-sha256sum -c netvis-v1.2.2-linux-x86_64.tar.gz.sha256
-tar -xzf netvis-v1.2.2-linux-x86_64.tar.gz
-cd netvis-v1.2.2-linux-x86_64
+sha256sum -c netvis-v1.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf netvis-v1.3.0-linux-x86_64.tar.gz
+cd netvis-v1.3.0-linux-x86_64
 ./install.sh        # installs to ~/.local (or /usr/local with sudo)
 ./remove.sh         # uninstalls
 ```

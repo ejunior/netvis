@@ -1,5 +1,5 @@
 CC ?= cc
-VERSION ?= 1.2.2
+VERSION ?= 1.3.0
 CFLAGS ?= -O2 -Wall -Wextra -Wshadow -Wstrict-prototypes -std=gnu23 -pthread -DNETVIS_VERSION=\"$(VERSION)\"
 LIB_SRCS = src/util.c src/ifaces.c src/scan.c src/enrich.c src/tree.c
 SRCS = src/main.c $(LIB_SRCS)

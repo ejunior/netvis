@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #ifndef NETVIS_VERSION
-#define NETVIS_VERSION "1.2.2"
+#define NETVIS_VERSION "1.3.0"
 #endif
 
 /* Compile-time array length; rejects pointers via C23 typeof + _Generic. */
